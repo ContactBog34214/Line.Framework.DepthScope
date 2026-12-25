@@ -1,0 +1,217 @@
+# .github/workflows/publish.yml
+name: .NET Build and Publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Publish target"
+        required: true
+        default: both
+        type: choice
+        options:
+          - both
+          - github
+          - nuget
+      version:
+        description: "Custom version (leave empty to auto-generate, e.g. 2026.1206.0)"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+      id-token: write # NuGet trusted publishing (OIDC → temporary API key)
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Calculate version
+        id: version
+        shell: bash
+        env:
+          CUSTOM_VERSION: ${{ inputs.version }}
+        run: |
+          set -e
+
+          # 自定义版本优先；允许带前缀 v，但 tag 仍会统一成 v<VERSION>。
+          CUSTOM="${CUSTOM_VERSION#v}"
+          CUSTOM="${CUSTOM//[[:space:]]/}"
+
+          if [ -n "$CUSTOM" ]; then
+            if [[ ! "$CUSTOM" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Invalid custom version: '$CUSTOM' (expected e.g. 2026.1206.0)" >&2
+              exit 1
+            fi
+
+            echo "Using custom version: $CUSTOM"
+            echo "version=$CUSTOM" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          TZ=UTC
+
+          YEAR=$(TZ=$TZ date +%Y)
+          MONTH=$(TZ=$TZ date +%-m)
+          DAY=$(TZ=$TZ date +%d)
+
+          DATE_PART="${MONTH}${DAY}"
+          BASE_VERSION="${YEAR}.${DATE_PART}"
+
+          echo "Date: ${YEAR}-${MONTH}-${DAY}"
+          echo "Base version: ${BASE_VERSION}"
+
+          MAX_NUMBER=-1
+
+          while IFS= read -r TAG; do
+            [ -z "$TAG" ] && continue
+
+            if [[ "$TAG" =~ ^v${BASE_VERSION//./\\.}\.([0-9]+)$ ]]; then
+              NUMBER="${BASH_REMATCH[1]}"
+
+              if (( NUMBER > MAX_NUMBER )); then
+                MAX_NUMBER=$NUMBER
+              fi
+            fi
+          done < <(git tag -l "v${BASE_VERSION}.*")
+
+          NEXT_NUMBER=$((MAX_NUMBER + 1))
+
+          VERSION="${BASE_VERSION}.${NEXT_NUMBER}"
+
+          echo "Existing max number: ${MAX_NUMBER}"
+          echo "Next version: ${VERSION}"
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Remove lock file if exists
+        run: |
+          rm -f ./Line.Framework.DepthScope/packages.lock.json || true
+          rm -f ./Line.Framework.DepthScope.Default/packages.lock.json || true
+
+      - name: Restore dependencies (all projects)
+        run: |
+          dotnet restore ./Line.Framework.DepthScope/ \
+            -p:RestorePackagesWithLockFile=false \
+            -p:RestoreLockedMode=false
+
+          dotnet restore ./Line.Framework.DepthScope.Default/ \
+            -p:RestorePackagesWithLockFile=false \
+            -p:RestoreLockedMode=false
+
+      # ============================================================
+      # Build
+      #
+      # /p:Version= 会覆盖 csproj 中的 Version
+      # 因此不需要修改 .csproj 文件
+      # ============================================================
+      - name: Build projects
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+
+          dotnet build ./Line.Framework.DepthScope/ \
+            -c Release \
+            -o ./Line.Framework.DepthScope/bin/Release/net10.0/ \
+            /p:Version="$VERSION"
+
+          dotnet build ./Line.Framework.DepthScope.Default/ \
+            -c Release \
+            -o ./Line.Framework.DepthScope.Default/bin/Release/net10.0/ \
+            /p:Version="$VERSION"
+
+      # ============================================================
+      # Pack
+      # ============================================================
+      - name: Pack both projects
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+
+          dotnet pack ./Line.Framework.DepthScope/ \
+            -c Release \
+            -o ./packages \
+            --no-build \
+            /p:Version="$VERSION"
+
+          dotnet pack ./Line.Framework.DepthScope.Default/ \
+            -c Release \
+            -o ./packages \
+            --no-build \
+            /p:Version="$VERSION"
+
+      # ============================================================
+      # 创建 Git Tag
+      #
+      # 两个 NuGet 包使用同一个版本，因此只需要一个 tag：
+      #
+      # v2026.302.0
+      # ============================================================
+      - name: Create and push tag
+        if: inputs.target != 'nuget'
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          TAG="v${VERSION}"
+
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG already exists on origin."
+            exit 1
+          fi
+
+          if git rev-parse "$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG already exists locally."
+            exit 1
+          fi
+
+          git tag "$TAG"
+          git push origin "$TAG"
+
+      # ============================================================
+      # GitHub Release
+      # ============================================================
+      - name: Create GitHub Release
+        if: inputs.target != 'nuget'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          name: "Release v${{ steps.version.outputs.version }}"
+          files: ./packages/*.nupkg
+          generate_release_notes: true
+
+      # ============================================================
+      # Push NuGet packages (trusted publishing / OIDC)
+      #
+      # 临时 key 只有 1 小时有效期、且一次 OIDC token 只能换一次，
+      # 所以登录步骤必须紧挨着推送执行。
+      # ============================================================
+      - name: NuGet login (OIDC → temp API key)
+        if: inputs.target != 'github'
+        id: nuget-login
+        uses: NuGet/login@v1
+        with:
+          user: SmellyFish
+
+      - name: Push both packages to NuGet.org
+        if: inputs.target != 'github'
+        run: |
+          for pkg in ./packages/*.nupkg; do
+            echo "Pushing $pkg"
+
+            dotnet nuget push "$pkg" \
+              --source https://api.nuget.org/v3/index.json \
+              --api-key "${{ steps.nuget-login.outputs.NUGET_API_KEY }}" \
+              --skip-duplicate
+          done

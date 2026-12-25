@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>disable</Nullable>
+    <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
+    <PackageId>Line.Framework.DepthScope.Default</PackageId>
+    <AssemblyName>Line.Framework.DepthScope.Default</AssemblyName>
+    <Version>2026.1.0</Version>
+    <Authors>SmellyFish</Authors>
+    <Description>Default implementations for Line.Framework.DepthScope (ScopeView, ScreenScopeObject)</Description>
+    <PackageOutputPath>./nupkg</PackageOutputPath>
+    <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
+    <RestoreLockedMode>false</RestoreLockedMode>
+
+    <!-- 框架 NuGet 包版本：仓库单独构建（CI / 独立克隆）时使用 -->
+    <LineFrameworkVersion>2026.1220.1</LineFrameworkVersion>
+  </PropertyGroup>
+
+  <!--
+    本地开发：与主线仓库并排放置时直接用工程引用；
+    CI / 单独克隆时退回 NuGet 包引用。
+  -->
+  <ItemGroup Condition="Exists('../../Line.Framework/Line.Framework.csproj')">
+    <ProjectReference Include="../../Line.Framework/Line.Framework.csproj" />
+    <ProjectReference Include="../../Line.Framework.Default/Line.Framework.Default.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="!Exists('../../Line.Framework/Line.Framework.csproj')">
+    <PackageReference Include="Line.Framework" Version="$(LineFrameworkVersion)" />
+    <PackageReference Include="Line.Framework.Default" Version="$(LineFrameworkVersion)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Line.Framework.DepthScope/Line.Framework.DepthScope.csproj" />
+  </ItemGroup>
+</Project>
