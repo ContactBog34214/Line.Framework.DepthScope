@@ -32,6 +32,6 @@
     <PackageReference Include="Line.Framework" Version="$(LineFrameworkVersion)" />
   </ItemGroup>
   <ItemGroup>
-    <None Include="../../readme.md" Pack="true" PackagePath="\" Link="readme.md" />
+    <None Include="../readme.md" Pack="true" PackagePath="\" Link="readme.md" />
   </ItemGroup>
 </Project>
