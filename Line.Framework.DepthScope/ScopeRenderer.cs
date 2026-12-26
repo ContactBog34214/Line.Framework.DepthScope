@@ -440,13 +440,23 @@ public sealed class ScopeRenderer : IDisposable
     {
         var factory = device.ResourceFactory;
 
+        // 深度格式优先 D32FloatS8UInt：实测 SDL3/Vulkan 下 D24UNormS8UInt 在相机拉远
+        // （两三千单位）后深度几乎分不出前后，远处的网格会穿到物体前面（看着像没开深度测试）。
+        // 驱动不支持 D32 时退回 D24。
+        PixelFormat depthFormat = device.Capabilities.IsTextureFormatSupported(
+            PixelFormat.D32FloatS8UInt,
+            TextureUsage.DepthStencilTarget
+        )
+            ? PixelFormat.D32FloatS8UInt
+            : PixelFormat.D24UNormS8UInt;
+
         var sceneTarget = factory.CreateRenderTarget(
             new RenderTargetCreateInfo
             {
                 Width = width,
                 Height = height,
                 ColorFormats = [PixelFormat.R8G8B8A8UNorm],
-                DepthFormat = PixelFormat.D24UNormS8UInt,
+                DepthFormat = depthFormat,
             }
         );
 
