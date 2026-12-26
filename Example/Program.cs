@@ -42,8 +42,8 @@ public static class Program
         f 3 5 4
         f 4 5 1
         g base
-        f 1 4 3
-        f 1 3 2
+        f 1 3 4
+        f 1 2 3
         """;
 
     public static async Task Main(string[] args)
