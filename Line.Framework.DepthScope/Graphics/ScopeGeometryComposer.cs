@@ -84,7 +84,7 @@ public sealed class ScopeGeometryComposer
         scope.Layout();
 
         Vector3d cameraPos = camera.Position;
-        Walk(scope, FallbackMaterial, 1f, cameraPos, default, context);
+        Walk(scope, FallbackMaterial, 1f, cameraPos, default, false, context);
 
         // 不透明段：直接就是 arena 的前半段（批次里的 Start 已经是最终下标）
         arena.AddRange(opaqueVertices.Span);
@@ -117,6 +117,7 @@ public sealed class ScopeGeometryComposer
         float inheritedOpacity,
         Vector3d cameraPos,
         ScopeClipVolume inheritedClip,
+        bool inheritedBackFaces,
         ScopeBuildContext context
     )
     {
@@ -127,10 +128,13 @@ public sealed class ScopeGeometryComposer
 
         // 3D Clip：容器的裁剪盒在容器本地空间，变换到顶点输出空间（相机相对世界）后与祖先求交
         ScopeClipVolume clip = inheritedClip;
+        bool backFaces = inheritedBackFaces;
         if (obj is ScopeContainer container && container.ClipChildren.Value)
         {
             Matrix4x4d worldRel = world * Matrix4x4d.CreateTranslation(-cameraPos);
             clip = clip.Intersect(container.LocalClipVolume.Transformed(worldRel));
+            // 裁剪后把原本被挡住的面（内壁）也画出来（子级继承）
+            backFaces |= container.ClipBackFaces.Value;
         }
 
         ScopeMaterial material = obj.Material ?? inheritedMaterial;
@@ -139,13 +143,13 @@ public sealed class ScopeGeometryComposer
         obj.EnsureContent(context);
         var verts = obj.LocalVertices;
         if (verts.Length > 0)
-            EmitBlock(obj, verts, world, material, opacity, cameraPos, obj.LocalCenter, clip);
+            EmitBlock(obj, verts, world, material, opacity, cameraPos, obj.LocalCenter, clip, backFaces);
 
         if (obj is ScopeContainer childrenOwner)
         {
             var children = childrenOwner.Children;
             for (int i = 0; i < children.Count; i++)
-                Walk(children[i], material, opacity, cameraPos, clip, context);
+                Walk(children[i], material, opacity, cameraPos, clip, backFaces, context);
         }
     }
 
@@ -157,7 +161,8 @@ public sealed class ScopeGeometryComposer
         float opacity,
         Vector3d cameraPos,
         Vector3d localCenter,
-        ScopeClipVolume clip
+        ScopeClipVolume clip,
+        bool backFaces
     )
     {
         // 法线矩阵 = 世界矩阵的逆转置（非均匀缩放时方向才正确）
@@ -231,12 +236,27 @@ public sealed class ScopeGeometryComposer
             {
                 // 3D Clip：完全在外 → 剔除，被平面穿过 → 截断（交点插值）
                 ScopeVertexClipper.ClipTriangle(w0, w1, w2, clip, vertexList);
+
+                // 裁剪后把原本被挡住的面也画出来：同一三角形反向绕序 + 反向法线再写一份
+                // （内壁）。仍被挡住的由深度测试自然隐藏，不做特殊处理。
+                if (backFaces)
+                {
+                    ScopeVertex r0 = Flip(w0);
+                    ScopeVertex r1 = Flip(w1);
+                    ScopeVertex r2 = Flip(w2);
+                    // 交换绕序（保持正面朝里）
+                    ScopeVertexClipper.ClipTriangle(r0, r2, r1, clip, vertexList);
+                }
             }
             batch.Count += vertexList.Count - before;
         }
 
         Flush();
     }
+
+    /// <summary>翻转一条边的朝向：法线取反（位置 / 颜色 / UV 不动）。</summary>
+    private static ScopeVertex Flip(in ScopeVertex v) =>
+        new(v.Position, -v.Normal, v.Color, v.UV);
 
     /// <summary>本地顶点 → 相机相对空间顶点（位置 / 法线 / 顶点色 × 材质色 × 不透明度）。</summary>
     private static ScopeVertex TransformVertex(

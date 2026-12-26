@@ -138,6 +138,35 @@ public class ScopeContainer : ScopeObject
         }
     }
 
+    private DynamicValue<bool> clipBackFaces = new(false, false);
+
+    /// <summary>
+    /// 裁剪后是否连「原本被挡住的面」一起画（默认 false）。
+    /// <para>
+    /// 闭合网格（盒子 / 球）被裁开后会露出朝里的那一侧：那原本是被前面挡住的背面，
+    /// 开背面剔除时根本不画，看到的就是破洞。打开本开关后，顶点管线把裁剪区里的每个
+    /// 三角形再以<b>反向绕序 + 反向法线</b>写一份（内壁），于是被剪开露出的内侧面会被渲染出来。
+    /// </para>
+    /// <para>
+    /// 仍被挡住的那些由深度测试自然隐掉，不做特殊处理 —— 也正因如此，这个开关只在
+    /// <see cref="ClipChildren"/> 生效且裁剪区非空时才有意义。
+    /// </para>
+    /// </summary>
+    public DynamicValue<bool> ClipBackFaces
+    {
+        get => clipBackFaces;
+        set
+        {
+            if (ReferenceEquals(clipBackFaces, value))
+                return;
+            if (clipBackFaces != null)
+                clipBackFaces.OnChange -= HandleChanged;
+            clipBackFaces = value ?? new(false, false);
+            clipBackFaces.OnChange += HandleChanged;
+            NotifyChanged();
+        }
+    }
+
     private void HandleChanged<T>(T _) => NotifyChanged();
 
     /// <summary>本地空间的裁剪盒（<see cref="ClipSize"/> 换算成凸体裁剪区）。</summary>

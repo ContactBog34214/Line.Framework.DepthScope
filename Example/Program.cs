@@ -257,6 +257,7 @@ public static class Program
             // 超出盒子的部分被剔除 / 截断，整组旋转时裁剪盒跟着一起转
             ClipChildren = new(true, false),
             ClipSize = new Vector3d(110f, 100f, 60f),
+            ClipBackFaces = new(true, false), // 裁开后露出的内壁也画出来
             Children =
             [
                 new ScopeBox
