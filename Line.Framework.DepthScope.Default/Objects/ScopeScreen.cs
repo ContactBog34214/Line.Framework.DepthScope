@@ -83,8 +83,29 @@ public sealed class ScopeScreen : ScopeObject
     /// 或者顶层容器的 <c>TouchMode</c> 本身就是 <c>All</c>（容器自己吃下点击）→ <c>true</c>；
     /// 都没碰到 → <c>false</c>。
     /// </para>
+    /// <para>
+    /// <b>线程安全</b>：UI 树归渲染线程所有，这里<b>只读</b>渲染线程在
+    /// <see cref="Render"/> 末尾生成的命中快照（<see cref="HitSnapshot"/>），
+    /// 不在输入线程上碰 UI 树 / 触发布局重建（那会和合成并发改视图集合）。
+    /// </para>
     /// </summary>
-    public bool HitTest(Vector2 uiPoint) => root.HitTest(uiPoint, out _) != null;
+    public bool HitTest(Vector2 uiPoint)
+    {
+        HitSnapshot snap = hitSnapshot;
+        if (snap == null)
+            return false;
+
+        Vector2 res = snap.Resolution;
+        if (uiPoint.X < 0f || uiPoint.Y < 0f || uiPoint.X >= res.X || uiPoint.Y >= res.Y)
+            return false;
+
+        if (snap.WholeScreen)
+            return true; // 根容器 TouchMode == All：整块屏都是命中
+
+        int cx = Math.Clamp((int)(uiPoint.X / snap.Cell), 0, snap.Cols - 1);
+        int cy = Math.Clamp((int)(uiPoint.Y / snap.Cell), 0, snap.Rows - 1);
+        return snap.Cells[cy * snap.Cols + cx];
+    }
 
     /// <summary>按屏上 UV（0..1，左上原点）做屏内命中测试。</summary>
     public bool HitTestUV(Vector2 uv)
@@ -101,6 +122,49 @@ public sealed class ScopeScreen : ScopeObject
     /// （射线继续往后找），因此屏上的鼠标 / 触摸输入只落在控件上（会被前面的控件挡住）。
     /// </remarks>
     public override bool HitTest(in ScopeHit hit) => HitTestUV(hit.UV);
+
+    /// <summary>渲染线程在 <see cref="Render"/> 末尾生成的命中快照（不可变，供输入线程读）。</summary>
+    private sealed class HitSnapshot
+    {
+        public Vector2 Resolution;
+        public bool WholeScreen;
+        public float Cell;
+        public int Cols;
+        public int Rows;
+        public bool[] Cells;
+    }
+
+    private const int HitCellSize = 4;
+    private volatile HitSnapshot hitSnapshot;
+    private volatile bool pendingClearFocus;
+
+    /// <summary>
+    /// 渲染线程：按网格采样内部 UI 的命中结果（只在根容器不是 <c>TouchMode.All</c> 时需要）。
+    /// </summary>
+    private HitSnapshot BuildHitSnapshot(Vector2 resolution)
+    {
+        int cols = Math.Max(1, (int)MathF.Ceiling(resolution.X / HitCellSize));
+        int rows = Math.Max(1, (int)MathF.Ceiling(resolution.Y / HitCellSize));
+        var cells = new bool[cols * rows];
+        for (int y = 0; y < rows; y++)
+        {
+            float py = MathF.Min(resolution.Y - 0.5f, y * HitCellSize + HitCellSize * 0.5f);
+            for (int x = 0; x < cols; x++)
+            {
+                float px = MathF.Min(resolution.X - 0.5f, x * HitCellSize + HitCellSize * 0.5f);
+                cells[y * cols + x] = root.HitTest(new Vector2(px, py), out _) != null;
+            }
+        }
+        return new HitSnapshot
+        {
+            Resolution = resolution,
+            WholeScreen = false,
+            Cell = HitCellSize,
+            Cols = cols,
+            Rows = rows,
+            Cells = cells,
+        };
+    }
 
     /// <summary>屏幕的世界尺寸（= UI 子树的设计分辨率；离屏分辨率按 View 像素尺寸换算）。</summary>
     public DynamicValue<Vector2> Size
@@ -132,7 +196,8 @@ public sealed class ScopeScreen : ScopeObject
     public override void WhenFocusLost()
     {
         base.WhenFocusLost();
-        root.ClearFocusPosition();
+        // UI 树归渲染线程：标记一下，在 Render()（渲染线程）开头清空内部 UI 位置焦点
+        pendingClearFocus = true;
     }
 
     /// <summary>把 UI 子树合成并渲染到离屏纹理。必须在渲染线程上调用。</summary>
@@ -141,12 +206,40 @@ public sealed class ScopeScreen : ScopeObject
         Vector2 resolution = ResolveResolution(out float layoutScale);
         LastResolution = resolution;
 
+        // 失焦后的清焦点必须在渲染线程做（UI 树归渲染线程所有）
+        if (pendingClearFocus)
+        {
+            pendingClearFocus = false;
+            root.ClearFocusPosition();
+        }
+
         // UI 子树按世界尺寸设计，用 Scale 把它放大到离屏分辨率：
         // 子控件的 Rect 与文字 RenderScale 都会跟着放大（文字按该倍率重新光栅化）。
         root.Scale = layoutScale;
 
+        bool layoutWasDirty = root.LayoutDirty;
+
         EnsureTarget((uint)MathF.Ceiling(resolution.X), (uint)MathF.Ceiling(resolution.Y));
         uiRenderer.Render(root, target);
+
+        // 命中快照：输入线程只读这份快照（不碰 UI 树，避免与合成并发改视图集合）
+        if (root.TouchMode == TouchMode.All)
+        {
+            hitSnapshot = new HitSnapshot { Resolution = resolution, WholeScreen = true };
+        }
+        else
+        {
+            HitSnapshot prev = hitSnapshot;
+            if (
+                prev == null
+                || prev.WholeScreen
+                || layoutWasDirty
+                || prev.Resolution != resolution
+            )
+            {
+                hitSnapshot = BuildHitSnapshot(resolution);
+            }
+        }
     }
 
     /// <summary>
