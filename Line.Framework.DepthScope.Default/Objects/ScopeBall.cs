@@ -58,7 +58,7 @@ public sealed class ScopeBall : ScopeObject
     }
 
     /// <inheritdoc/>
-    protected override void BuildContent(IScopeVertexWriter writer)
+    protected override void BuildContent(IScopeVertexWriter writer, ScopeBuildContext context)
     {
         if (radius <= 0f)
             return;

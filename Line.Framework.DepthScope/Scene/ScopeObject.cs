@@ -176,11 +176,21 @@ public abstract class ScopeObject
     private readonly ScopeVertexSink localVertices = new();
     private long builtVersion = -1;
     private bool built;
+    private ScopeBuildContext lastContext;
     private Vector3 boundsMin;
     private Vector3 boundsMax;
 
-    /// <summary>产出本对象的本地空间顶点。只在内容版本变化时调用。</summary>
-    protected abstract void BuildContent(IScopeVertexWriter writer);
+    /// <summary>
+    /// 产出本对象的本地空间顶点。只在内容版本变化（或上下文变了、且 <see cref="DependsOnBuildContext"/> 为 true）时调用。
+    /// <paramref name="context"/> 是当前 View 的缩放 / 渲染像素尺寸（不需要的几何直接忽略）。
+    /// </summary>
+    protected abstract void BuildContent(IScopeVertexWriter writer, ScopeBuildContext context);
+
+    /// <summary>
+    /// 内容是否依赖 <see cref="ScopeBuildContext"/>（缩放 / View 像素尺寸）。
+    /// 为 true 时上下文变化会触发 <see cref="BuildContent"/> 重建（例如 UI 屏按分辨率重画）。
+    /// </summary>
+    protected virtual bool DependsOnBuildContext => false;
 
     /// <summary>
     /// 按本地顶点下标取该顶点使用的材质（<c>null</c> = 用对象自己的 <see cref="Material"/> / 继承材质）。
@@ -189,13 +199,18 @@ public abstract class ScopeObject
     public virtual ScopeMaterial GetVertexMaterial(int vertexIndex) => null;
 
     /// <summary>确认本地顶点缓存是最新的（渲染器合并前调用）。</summary>
-    public void EnsureContent()
+    public void EnsureContent(ScopeBuildContext context)
     {
-        if (built && builtVersion == ContentVersion)
+        if (
+            built
+            && builtVersion == ContentVersion
+            && (!DependsOnBuildContext || lastContext == context)
+        )
             return;
 
         localVertices.Clear();
-        BuildContent(localVertices);
+        BuildContent(localVertices, context);
+        lastContext = context;
         builtVersion = ContentVersion;
         built = true;
 

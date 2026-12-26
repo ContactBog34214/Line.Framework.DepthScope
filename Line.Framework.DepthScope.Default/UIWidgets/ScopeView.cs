@@ -193,7 +193,7 @@ public sealed class ScopeView : UIContainer
             else if (NeedsRefresh(pixelSize))
             {
                 LastFrameRendered = true;
-                Render(pixelSize);
+                Render(pixelSize, scale);
             }
             else
             {
@@ -243,13 +243,13 @@ public sealed class ScopeView : UIContainer
         return false;
     }
 
-    private void Render(Vector2 pixelSize)
+    private void Render(Vector2 pixelSize, float scale)
     {
         var cam = ActiveCamera;
         // 渲染分辨率 / 降采样方式都由 resolutionScale 决定，在 ScopeRenderer 里算。
         // 异步模式下槽位还没空出来时这一帧不提交：保持 last* 不变，下一帧还会再试
         // （期间继续呈现上一张已完成的纹理）。
-        if (!renderer.Submit(scope, cam, pixelSize, resolutionScale, rgss))
+        if (!renderer.Submit(scope, cam, pixelSize, resolutionScale, rgss, scale))
             return;
 
         lastScopeVersion = scope.Version;

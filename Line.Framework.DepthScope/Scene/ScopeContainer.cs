@@ -68,7 +68,7 @@ public class ScopeContainer : ScopeObject
     }
 
     /// <inheritdoc/>
-    protected override void BuildContent(IScopeVertexWriter writer)
+    protected override void BuildContent(IScopeVertexWriter writer, ScopeBuildContext context)
     {
         // 容器自己不带几何：子对象的顶点由合并阶段统一收集。
     }

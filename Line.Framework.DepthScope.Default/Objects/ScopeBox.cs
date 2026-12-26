@@ -56,7 +56,7 @@ public sealed class ScopeBox : ScopeObject
     }
 
     /// <inheritdoc/>
-    protected override void BuildContent(IScopeVertexWriter writer)
+    protected override void BuildContent(IScopeVertexWriter writer, ScopeBuildContext context)
     {
         float hx = size.X * 0.5f;
         float hy = size.Y * 0.5f;

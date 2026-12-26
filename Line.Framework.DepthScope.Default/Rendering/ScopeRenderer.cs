@@ -238,7 +238,8 @@ public sealed class ScopeRenderer : IDisposable
         ScopeCamera camera,
         Vector2 pixelSize,
         float resolution,
-        bool rgss = false
+        bool rgss = false,
+        float viewScale = 1f
     )
     {
         ArgumentNullException.ThrowIfNull(scope);
@@ -276,7 +277,8 @@ public sealed class ScopeRenderer : IDisposable
         }
 
         // ---- CPU 侧合并（本地顶点 → 世界空间，材质色/不透明度烘进顶点色） ----
-        Compose(scope, camera);
+        // 传给对象的呈现上下文：View 的缩放 + View 实际渲染像素尺寸
+        Compose(scope, camera, new ScopeBuildContext(viewScale, renderSize));
         LastVertexCount = arena.Count;
 
         // ---- 上传顶点 ----
@@ -393,7 +395,7 @@ public sealed class ScopeRenderer : IDisposable
     /// 把 Scene 的顶点合并成一段世界空间流：前段不透明、后段透明（远→近），
     /// 并生成按（材质/贴图）分好的绘制批次。
     /// </summary>
-    private void Compose(Scope scope, ScopeCamera camera)
+    private void Compose(Scope scope, ScopeCamera camera, ScopeBuildContext context)
     {
         opaqueVertices.Clear();
         transparentVertices.Clear();
@@ -404,7 +406,7 @@ public sealed class ScopeRenderer : IDisposable
 
         Vector3 cameraPos = camera.Position;
         Matrix4x4 scopeWorld = scope.GetLocalMatrix();
-        Walk(scope, scopeWorld, FallbackMaterial, 1f, cameraPos);
+        Walk(scope, scopeWorld, FallbackMaterial, 1f, cameraPos, context);
 
         // 不透明段：直接就是 arena 的前半段（批次里的 Start 已经是最终下标）
         arena.AddRange(opaqueVertices.Span);
@@ -436,7 +438,8 @@ public sealed class ScopeRenderer : IDisposable
         in Matrix4x4 parentWorld,
         ScopeMaterial inheritedMaterial,
         float inheritedOpacity,
-        Vector3 cameraPos
+        Vector3 cameraPos,
+        ScopeBuildContext context
     )
     {
         if (!obj.Visible)
@@ -446,7 +449,7 @@ public sealed class ScopeRenderer : IDisposable
         ScopeMaterial material = obj.Material ?? inheritedMaterial;
         float opacity = inheritedOpacity * Math.Clamp(obj.Opacity, 0f, 1f);
 
-        obj.EnsureContent();
+        obj.EnsureContent(context);
         var verts = obj.LocalVertices;
         if (verts.Length > 0)
             EmitBlock(obj, verts, world, material, opacity, cameraPos, obj.LocalCenter);
@@ -455,7 +458,7 @@ public sealed class ScopeRenderer : IDisposable
         {
             var children = container.Children;
             for (int i = 0; i < children.Count; i++)
-                Walk(children[i], world, material, opacity, cameraPos);
+                Walk(children[i], world, material, opacity, cameraPos, context);
         }
     }
 

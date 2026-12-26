@@ -13,14 +13,17 @@ namespace Line.Framework.DepthScope.Objects;
 /// 3D 里的 2D UI 屏：把一个 <see cref="UIRootContainer"/> 的 UI 子树渲染到离屏纹理，
 /// 再作为一张不受光照的贴图 quad 贴在 Scope 里（正对 -Z，默认相机在 -Z 侧）。
 /// <para>
+/// <b>分辨率</b>：UI 子树的离屏分辨率跟随 View 的实际渲染像素尺寸（<see cref="ScopeBuildContext.PixelSize"/>）——
+/// 取 View 的较长轴作为本屏较长轴的像素数，另一边按屏的世界宽高比推出（向上取整）。
+/// UI 子树本身仍按 <see cref="Size"/>（世界尺寸）布局：把 <c>Root.Scale</c> 设为
+/// 「分辨率 / 世界尺寸」，UI 内容（文字等）就会按该倍率重新光栅化保持清晰；
+/// View 的缩放（<see cref="ScopeBuildContext.Scale"/>）也通过这条链路作用到 UIContainer。
+/// </para>
+/// <para>
 /// <b>驱动方式</b>：在渲染线程上调用 <see cref="Render"/> 重新合成 UI 子树并画到离屏纹理；
 /// 因为纹理内容变了不会自动触发 ScopeView 重渲（Scope 的版本号没变），
 /// 需要调用方在 <see cref="Render"/> 之后让 Scope 重渲（例如 <c>scope.Invalidate()</c>，
 /// 或者场景里本来就有别的动画每帧在改 Scope）。
-/// </para>
-/// <para>
-/// 离屏目标用 UI 渲染器管线的输出格式（它只接受与初始化 Swapchain 相同格式的目标），
-/// 纹理在 <see cref="Render"/> 里首次创建，尺寸变化时会重建。
 /// </para>
 /// </summary>
 public sealed class ScopeScreen : ScopeObject
@@ -31,25 +34,27 @@ public sealed class ScopeScreen : ScopeObject
     private readonly ScopeMaterial material = new() { Unlit = true };
 
     private Vector2 size;
+    private ScopeBuildContext context;
     private IRenderTarget target;
     private PixelFormat targetFormat;
 
     /// <param name="device">渲染线程所属设备（离屏目标在它上面创建）。</param>
     /// <param name="uiRenderer">UI 渲染器模块（用它的 Render(root, target) 画子树）。</param>
-    /// <param name="size">屏幕世界尺寸（也决定离屏纹理的像素大小）。</param>
+    /// <param name="size">屏幕世界尺寸（也是 UI 子树的设计/布局尺寸）。</param>
     public ScopeScreen(IGraphicsDevice device, UIRendererModule uiRenderer, Vector2 size)
     {
         this.device = device ?? throw new ArgumentNullException(nameof(device));
         this.uiRenderer = uiRenderer ?? throw new ArgumentNullException(nameof(uiRenderer));
         this.size = new Vector2(MathF.Max(1f, size.X), MathF.Max(1f, size.Y));
         root.Name = "ScopeScreen.Root";
+        context = new ScopeBuildContext(1f, this.size);
         Material = material;
     }
 
-    /// <summary>UI 子树的根容器：往它下面 AddChild 控件即可。</summary>
+    /// <summary>UI 子树的根容器：往它下面 AddChild 控件即可（按 <see cref="Size"/> 的世界尺寸布局）。</summary>
     public UIRootContainer Root => root;
 
-    /// <summary>屏幕的世界尺寸（= UI 子树按 1:1 像素布局的尺寸）。</summary>
+    /// <summary>屏幕的世界尺寸（= UI 子树的设计分辨率；离屏分辨率按 View 像素尺寸换算）。</summary>
     public Vector2 Size
     {
         get => size;
@@ -63,13 +68,47 @@ public sealed class ScopeScreen : ScopeObject
         }
     }
 
+    /// <summary>内容依赖 View 的缩放 / 像素尺寸（分辨率随 View 变）。</summary>
+    protected override bool DependsOnBuildContext => true;
+
     /// <summary>把 UI 子树合成并渲染到离屏纹理。必须在渲染线程上调用。</summary>
     public void Render()
     {
-        uint w = (uint)MathF.Ceiling(size.X);
-        uint h = (uint)MathF.Ceiling(size.Y);
-        EnsureTarget(w, h);
+        Vector2 resolution = ResolveResolution(out float layoutScale);
+
+        // UI 子树按世界尺寸设计，用 Scale 把它放大到离屏分辨率：
+        // 子控件的 Rect 与文字 RenderScale 都会跟着放大（文字按该倍率重新光栅化）。
+        root.Scale = layoutScale;
+
+        EnsureTarget((uint)MathF.Ceiling(resolution.X), (uint)MathF.Ceiling(resolution.Y));
         uiRenderer.Render(root, target);
+    }
+
+    /// <summary>
+    /// 离屏分辨率：取 View 实际渲染像素尺寸的较长轴作为本屏较长轴的像素数，
+    /// 另一边按屏的世界宽高比推出（向上取整）。
+    /// </summary>
+    private Vector2 ResolveResolution(out float layoutScale)
+    {
+        Vector2 viewPx = context.PixelSize;
+        float longView = MathF.Max(viewPx.X, viewPx.Y);
+        if (!(longView >= 1f))
+            longView = MathF.Max(size.X, size.Y);
+
+        if (size.X >= size.Y)
+        {
+            float w = MathF.Max(1f, MathF.Ceiling(longView));
+            float h = MathF.Max(1f, MathF.Ceiling(w * size.Y / size.X));
+            layoutScale = w / size.X;
+            return new Vector2(w, h);
+        }
+        else
+        {
+            float h = MathF.Max(1f, MathF.Ceiling(longView));
+            float w = MathF.Max(1f, MathF.Ceiling(h * size.X / size.Y));
+            layoutScale = h / size.Y;
+            return new Vector2(w, h);
+        }
     }
 
     private void EnsureTarget(uint width, uint height)
@@ -101,8 +140,11 @@ public sealed class ScopeScreen : ScopeObject
     }
 
     /// <inheritdoc/>
-    protected override void BuildContent(IScopeVertexWriter writer)
+    protected override void BuildContent(IScopeVertexWriter writer, ScopeBuildContext context)
     {
+        // 记下 View 的缩放 / 渲染像素尺寸，Render() 里按它决定离屏分辨率
+        this.context = context;
+
         float hw = size.X * 0.5f;
         float hh = size.Y * 0.5f;
         var white = new RgbaFloat(1f, 1f, 1f, 1f);
