@@ -1,7 +1,7 @@
 using System.Numerics;
 using Line.Framework.Types;
 
-namespace Line.Framework.DepthScope;
+namespace Line.Framework.DepthScope.Objects;
 
 /// <summary>
 /// 坐标网格：在对象本地空间的 <b>XZ 平面</b>（y = 0）上画一组等距线，
@@ -116,7 +116,7 @@ public sealed class ScopeGrid : ScopeObject
     }
 
     /// <inheritdoc/>
-    protected internal override void BuildContent(IScopeVertexWriter writer)
+    protected override void BuildContent(IScopeVertexWriter writer)
     {
         float extent = halfCells * cellSize;
         float hw = lineWidth * 0.5f;

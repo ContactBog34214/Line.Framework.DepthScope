@@ -139,8 +139,8 @@ public sealed class ScopeCamera
         return true;
     }
 
-    /// <summary>视图 × 投影矩阵（行向量约定：<c>v * ViewProjection</c>）。</summary>
-    internal Matrix4x4 GetViewProjection(Vector2 viewportSize)
+    /// <summary>视图 × 投影矩阵（行向量约定：<c>v * ViewProjection</c>）。视口尺寸决定投影宽高比。</summary>
+    public Matrix4x4 GetViewProjection(Vector2 viewportSize)
     {
         var world = GetWorldMatrix();
         Matrix4x4 view;

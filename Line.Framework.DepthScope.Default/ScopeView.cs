@@ -3,7 +3,7 @@ using Line.Framework.Graphics;
 using Line.Framework.Types;
 using Line.Framework.UI;
 
-namespace Line.Framework.DepthScope;
+namespace Line.Framework.DepthScope.Default;
 
 /// <summary>
 /// 3D 视口控件：把一个 <see cref="Scope"/> 从相机看的样子渲染到离屏纹理，
