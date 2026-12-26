@@ -174,13 +174,13 @@ public static class Program
         pyramid.SetMaterial("base", new ScopeMaterial { Color = new RgbaFloat(0.35f, 0.5f, 0.3f, 1f) });
         scope.AddChild(pyramid);
 
-        // ---- 3D 视口 ----
+        // ---- 3D 视口（铺满全屏，后加的 FPS 文字与图表叠在它上面） ----
         // TouchMode.All：点它才能拿到焦点（焦点是「锁光标操作视角」的前提）。
         var view = new ScopeView(gpuModule.Device, rendererModule.ResourceLayout, scope)
         {
             Name = "ScopeView",
-            Position = new Coord2(new Vector2(40f, 120f), Vector2.Zero),
-            Size = new Coord2(new Vector2(780f, 540f), Vector2.Zero),
+            Position = new Coord2(Vector2.Zero, Vector2.Zero),
+            Size = new Coord2(Vector2.Zero, Vector2.One),
             TouchMode = TouchMode.All,
         };
         root.AddChild(view);
@@ -298,8 +298,9 @@ public static class Program
             if (releaseRequested)
             {
                 releaseRequested = false;
-                // 焦点清到视口外（(0,0) 处是背景，没有可命中的控件）→ 下一行判定为未聚焦 → 解锁
-                ui.Root.FocusAt(Vector2.Zero);
+                // 视口铺满全屏，点哪儿都会落在它身上，所以 Tab 直接清空位置焦点
+                // → 下一行判定为未聚焦 → 解锁光标
+                ui.Root.ClearFocusPosition();
             }
 
             bool viewFocused = IsFocused(ui.Root, view);
