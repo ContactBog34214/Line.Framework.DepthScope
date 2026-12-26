@@ -31,6 +31,7 @@ public sealed class ScopeView : UIContainer
     private Scope scope;
     private ScopeCamera camera;
     private float resolutionScale;
+    private bool rgss;
     private bool continuous;
     private bool dirty = true;
 
@@ -96,6 +97,19 @@ public sealed class ScopeView : UIContainer
     ///       渲染分辨率取「较长边 × 倍数（向上取整）」，另一边按原宽高比（向上取整）。</item>
     /// </list>
     /// </summary>
+    /// <summary>是否使用 RGSS（旋转网格 4 点）降采样；可与 <see cref="ResolutionScale"/> 的正数倍率叠加使用。</summary>
+    public bool RGSS
+    {
+        get => rgss;
+        set
+        {
+            if (rgss == value)
+                return;
+            rgss = value;
+            dirty = true;
+        }
+    }
+
     public float ResolutionScale
     {
         get => resolutionScale;
@@ -215,7 +229,7 @@ public sealed class ScopeView : UIContainer
     {
         var cam = ActiveCamera;
         // 渲染分辨率 / 降采样方式都由 resolutionScale 决定，在 ScopeRenderer 里算
-        renderer.Submit(scope, cam, pixelSize, resolutionScale);
+        renderer.Submit(scope, cam, pixelSize, resolutionScale, rgss);
 
         lastScopeVersion = scope.Version;
         lastCameraVersion = cam.Version;
