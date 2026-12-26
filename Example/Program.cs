@@ -507,10 +507,9 @@ public static class Program
         };
         screen.Root.AddChild(screenText);
 
-        // 输入框：点它可以把内部 UI 的焦点给到它（caret 出现；键盘事件暂无 3D 转发）
-        screen.Root.AddChild(
-            new UIInput(res)
-            {
+        // 输入框：点它可以把内部 UI 的焦点给到它；Screen 聚焦时键盘/文本会转发进来
+        var screenInput = new UIInput(res)
+        {
                 Name = "ScreenInput",
                 FontId = mono,
                 FontSize = 18,
@@ -519,8 +518,8 @@ public static class Program
                 BackgroundColor = new RgbaFloat(0.16f, 0.2f, 0.32f, 1f),
                 Position = new Coord2(new Vector2(10f, 62f), Vector2.Zero),
                 Size = new Coord2(new Vector2(220f, 30f), Vector2.Zero),
-            }
-        );
+            };
+        screen.Root.AddChild(screenInput);
 
         // 屏内按钮：点击计数 +1（走 Scope → Screen 的输入转发）
         int screenClicks = 0;

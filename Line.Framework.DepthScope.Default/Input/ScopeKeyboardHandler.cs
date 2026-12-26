@@ -14,7 +14,7 @@ namespace Line.Framework.DepthScope.Input;
 /// 点击命中的对象会由输入层自动成为位置焦点。
 /// </para>
 /// </summary>
-public sealed class ScopeKeyboardHandler : KeyboardHandler
+public class ScopeKeyboardHandler : KeyboardHandler
 {
     private readonly ScopeInputContext ctx;
 

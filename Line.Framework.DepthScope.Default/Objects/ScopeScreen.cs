@@ -180,6 +180,7 @@ public sealed class ScopeScreen : ScopeObject
         root.PropagateRootInput(null);
         Input.Manager.RegisterHandler(new ScopeScreenMouseHandler(Input, this));
         Input.Manager.RegisterHandler(new ScopeScreenTouchHandler(Input, this));
+        Input.Manager.RegisterHandler(new ScopeScreenKeyboardHandler(Input, this));
     }
 
     /// <inheritdoc/>
