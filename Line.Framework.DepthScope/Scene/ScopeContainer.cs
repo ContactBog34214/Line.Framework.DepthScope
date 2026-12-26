@@ -39,6 +39,7 @@ public class ScopeContainer : ScopeObject
         child.Parent?.RemoveChild(child);
         child.Parent = this;
         children.Add(child);
+        child.ReparentInput();
         NotifyChanged();
     }
 
@@ -49,6 +50,7 @@ public class ScopeContainer : ScopeObject
             return false;
         if (ReferenceEquals(child.Parent, this))
             child.Parent = null;
+        child.ReparentInput();
         NotifyChanged();
         return true;
     }
@@ -62,6 +64,7 @@ public class ScopeContainer : ScopeObject
         {
             if (ReferenceEquals(child.Parent, this))
                 child.Parent = null;
+            child.ReparentInput();
         }
         children.Clear();
         NotifyChanged();

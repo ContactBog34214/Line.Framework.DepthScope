@@ -1,6 +1,7 @@
 using System.Numerics;
 using Line.Framework.Default.App.Modules.UI;
 using Line.Framework.DepthScope.Graphics;
+using Line.Framework.DepthScope.Input;
 using Line.Framework.DepthScope.Materials;
 using Line.Framework.DepthScope.Scene;
 using Line.Framework.Graphics;
@@ -54,6 +55,9 @@ public sealed class ScopeScreen : ScopeObject
     /// <summary>UI 子树的根容器：往它下面 AddChild 控件即可（按 <see cref="Size"/> 的世界尺寸布局）。</summary>
     public UIRootContainer Root => root;
 
+    /// <summary>最近一次 <see cref="Render"/> 用的离屏分辨率（像素）：命中 UV 乘它得到内部 UI 坐标。</summary>
+    public Vector2 LastResolution { get; private set; }
+
     /// <summary>屏幕的世界尺寸（= UI 子树的设计分辨率；离屏分辨率按 View 像素尺寸换算）。</summary>
     public Vector2 Size
     {
@@ -75,6 +79,7 @@ public sealed class ScopeScreen : ScopeObject
     public void Render()
     {
         Vector2 resolution = ResolveResolution(out float layoutScale);
+        LastResolution = resolution;
 
         // UI 子树按世界尺寸设计，用 Scale 把它放大到离屏分辨率：
         // 子控件的 Rect 与文字 RenderScale 都会跟着放大（文字按该倍率重新光栅化）。
@@ -137,6 +142,53 @@ public sealed class ScopeScreen : ScopeObject
 
         // 材质贴图指向新的离屏纹理（Texture 的 setter 会通知 Scope 版本 +1）
         material.Texture = target.ColorTextures[0];
+    }
+
+    private bool inputEnabled;
+
+    /// <summary>
+    /// 启用指针输入转发：给本对象挂 <see cref="ScopeScreenMouseHandler"/>（射线命中 → UV → 内部 UI 坐标），
+    /// 并让内部 UI 子树建好自己的输入处理器（内部树是独立的小世界，输入根传 null）。
+    /// <para>需要根 <c>ScopeInputManager</c> 已经接入输入源（<c>ScopeView.ConnectScopeInput</c>）。</para>
+    /// </summary>
+    public void EnableInput()
+    {
+        if (inputEnabled)
+            return;
+        inputEnabled = true;
+
+        root.PropagateRootInput(null);
+        Input.Manager.RegisterHandler(new ScopeScreenMouseHandler(Input, this));
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>精确到平面 + 矩形：命中点在屏本地 z = 0 的四边形内，并给出 UV（左上原点）。</remarks>
+    public override bool TryPick(in ScopeRay localRay, out ScopeHit hit)
+    {
+        hit = default;
+
+        float dz = localRay.Direction.Z;
+        if (MathF.Abs(dz) < 1e-9f)
+            return false;
+
+        float t = -localRay.Origin.Z / dz;
+        if (t <= 0f)
+            return false;
+
+        Vector3 p = localRay.Origin + localRay.Direction * t;
+        float hw = size.X * 0.5f;
+        float hh = size.Y * 0.5f;
+        if (p.X < -hw || p.X > hw || p.Y < -hh || p.Y > hh)
+            return false;
+
+        hit = new ScopeHit
+        {
+            Target = this,
+            Distance = t,
+            LocalPoint = p,
+            UV = new Vector2((p.X + hw) / size.X, (p.Y + hh) / size.Y),
+        };
+        return true;
     }
 
     /// <inheritdoc/>

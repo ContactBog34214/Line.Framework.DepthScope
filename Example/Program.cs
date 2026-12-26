@@ -11,6 +11,7 @@ using Line.Framework.Default.App.Modules.UI;
 using Line.Framework.Default.IO.Input;
 using Line.Framework.Default.UIWidgets;
 using Line.Framework.DepthScope.Graphics;
+using Line.Framework.DepthScope.Input;
 using Line.Framework.DepthScope.Materials;
 using Line.Framework.DepthScope.Objects;
 using Line.Framework.DepthScope.Rendering;
@@ -157,13 +158,25 @@ public static class Program
         scope.Camera.Position = new Vector3(0f, 0f, -520f);
         scope.Camera.FieldOfView = 55f;
 
+        var boxMat = new ScopeMaterial { Color = new RgbaFloat(0.45f, 0.55f, 1f, 1f) };
         var boxModel = new ScopeBox
         {
             Name = "Box",
             Size = new Vector3(140f, 140f, 140f),
-            Material = new ScopeMaterial { Color = new RgbaFloat(0.45f, 0.55f, 1f, 1f) },
+            Material = boxMat,
         };
         scope.AddChild(boxModel);
+
+        // 3D 拾取演示：点中盒子 → 材质在蓝 / 品红之间切换
+        var boxHandler = new ScopeMouseHandler(boxModel.Input);
+        boxHandler.HitDown += (_, _, _) =>
+        {
+            boxMat.Color =
+                boxMat.Color.B > 0.9f
+                    ? new RgbaFloat(0.9f, 0.3f, 0.8f, 1f)
+                    : new RgbaFloat(0.45f, 0.55f, 1f, 1f);
+        };
+        boxModel.Input.Manager.RegisterHandler(boxHandler);
 
         // ---- 贴图：解码内嵌的 PNG 并只绑到盒子的 -Z 面（index 5，默认相机看到的那面）----
         using (var logoStream = Assembly
@@ -275,6 +288,14 @@ public static class Program
             RGSS = true, // 旋转网格 4 点降采样（按钮切换）
         };
         root.AddChild(view);
+
+        // 3D 输入：把输入源接到这个 View 所属 Scope 的根输入管理器上
+        // （事件坐标按 UI 缩放换算到 UI 空间；拾取时再经 View 的逆矩阵 + 相机反投影成射线）
+        view.ConnectScopeInput(
+            inputModule.Input,
+            ui.Scale,
+            () => inputModule.Legacy.CursorPosition
+        );
 
         // 视口自己的鼠标处理器：LockCursor 需要控件在焦点链上才生效，由它把请求
         // 转发给根链宿主（窗口的相对鼠标模式）。
@@ -455,6 +476,35 @@ public static class Program
             TouchMode = TouchMode.None,
         };
         screen.Root.AddChild(screenText);
+
+        // 屏内按钮（内部 2D UI 的可交互控件）：点击计数 +1（走 Scope → Screen 的输入转发）
+        int screenClicks = 0;
+        var screenButton = new UIButton
+        {
+            Name = "ScreenButton",
+            color = new RgbaFloat(0.25f, 0.4f, 0.7f, 1f),
+            Position = new Coord2(new Vector2(152f, 98f), Vector2.Zero),
+            Size = new Coord2(new Vector2(76f, 40f), Vector2.Zero),
+        };
+        screenButton.WhenClick += (_, _) => screenClicks++;
+        screen.Root.AddChild(screenButton);
+        screen.Root.AddChild(
+            new UIText(res)
+            {
+                Name = "ScreenButtonText",
+                FontId = mono,
+                FontSize = 20,
+                color = new RgbaFloat(0.9f, 0.95f, 1f, 1f),
+                XAlignment = Alignment.Center,
+                YAlignment = Alignment.Center,
+                Text = "TAP",
+                Position = new Coord2(new Vector2(152f, 98f), Vector2.Zero),
+                Size = new Coord2(new Vector2(76f, 40f), Vector2.Zero),
+                TouchMode = TouchMode.None,
+            }
+        );
+
+        screen.EnableInput(); // Scope → Screen 的指针转发（命中 UV → 内部 UI 坐标）
         scope.AddChild(screen);
 
         // ---- 坐标轴标签（X / Y / Z）：按 gizmo 相机的投影把文字摆到轴尖附近 ----
@@ -664,7 +714,7 @@ public static class Program
                 if (!string.Equals(perfText.Text.Value, text, StringComparison.Ordinal))
                     perfText.Text = text;
 
-                string screenLine = $"{fps:0} FPS";
+                string screenLine = $"{fps:0} FPS  #{screenClicks}";
                 if (!string.Equals(screenText.Text.Value, screenLine, StringComparison.Ordinal))
                     screenText.Text = screenLine;
             }

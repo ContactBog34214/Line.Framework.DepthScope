@@ -139,6 +139,42 @@ public sealed class ScopeCamera
         return true;
     }
 
+    /// <summary>
+    /// 视口像素坐标 → 世界空间射线（<see cref="TryProject"/> 的逆）。
+    /// <para>射线起点在近裁剪面上，方向已归一化；投影矩阵不可逆时返回 false。</para>
+    /// </summary>
+    /// <param name="viewportPoint">视口内像素坐标（左上原点、y 向下）</param>
+    /// <param name="viewportSize">视口像素尺寸（决定投影宽高比，要和渲染时一致）</param>
+    /// <param name="ray">世界射线</param>
+    public bool TryUnproject(Vector2 viewportPoint, Vector2 viewportSize, out ScopeRay ray)
+    {
+        ray = default;
+        if (viewportSize.X <= 0f || viewportSize.Y <= 0f)
+            return false;
+
+        Matrix4x4 viewProjection = GetViewProjection(viewportSize);
+        if (!Matrix4x4.Invert(viewProjection, out var inverse))
+            return false;
+
+        float ndcX = viewportPoint.X / viewportSize.X * 2f - 1f;
+        float ndcY = 1f - viewportPoint.Y / viewportSize.Y * 2f;
+
+        Vector4 near = Vector4.Transform(new Vector4(ndcX, ndcY, 0f, 1f), inverse);
+        Vector4 far = Vector4.Transform(new Vector4(ndcX, ndcY, 1f, 1f), inverse);
+        if (MathF.Abs(near.W) < 1e-8f || MathF.Abs(far.W) < 1e-8f)
+            return false;
+
+        Vector3 p0 = new Vector3(near.X, near.Y, near.Z) / near.W;
+        Vector3 p1 = new Vector3(far.X, far.Y, far.Z) / far.W;
+        Vector3 dir = p1 - p0;
+        float len = dir.Length();
+        if (len < 1e-8f)
+            return false;
+
+        ray = new ScopeRay(p0, dir / len);
+        return true;
+    }
+
     /// <summary>视图 × 投影矩阵（行向量约定：<c>v * ViewProjection</c>）。视口尺寸决定投影宽高比。</summary>
     public Matrix4x4 GetViewProjection(Vector2 viewportSize)
     {

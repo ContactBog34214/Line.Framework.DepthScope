@@ -1,6 +1,7 @@
 using System.Numerics;
 using Line.Framework.Types;
 using Line.Framework.DepthScope.Graphics;
+using Line.Framework.DepthScope.Input;
 using Line.Framework.DepthScope.Materials;
 
 namespace Line.Framework.DepthScope.Scene;
@@ -140,6 +141,110 @@ public abstract class ScopeObject
         Matrix4x4.CreateScale(scale)
         * RotationFromEuler(rotation)
         * Matrix4x4.CreateTranslation(position);
+
+    /// <summary>世界矩阵（本地 → 世界：沿父链把各级局部矩阵乘起来）。</summary>
+    public Matrix4x4 GetWorldMatrix()
+    {
+        Matrix4x4 world = GetLocalMatrix();
+        for (var p = Parent; p != null; p = p.Parent)
+            world *= p.GetLocalMatrix();
+        return world;
+    }
+
+    #region 拾取与输入
+
+    private ScopeInputManager input;
+
+    /// <summary>
+    /// 本对象的输入管理器（懒创建，父级自动成为它的 parent —— 沿父链组成与 UI 同构的输入树）。
+    /// </summary>
+    public ScopeInputManager Input => input ??= CreateInput();
+
+    internal ScopeInputManager InputIfCreated => input;
+
+    private ScopeInputManager CreateInput()
+    {
+        var m = new ScopeInputManager(this);
+        m.SetParent(Parent?.Input);
+        return m;
+    }
+
+    /// <summary>父级变化时把已创建的管理器挂到新的父级下。</summary>
+    internal void ReparentInput() => input?.SetParent(Parent?.Input);
+
+    /// <summary>
+    /// 本地空间射线拾取（<paramref name="localRay"/> 的 Direction 可以未归一化，
+    /// 此时 <see cref="ScopeHit.Distance"/> 与入参同一尺度）。
+    /// <para>默认实现：本地包围盒（AABB）求交 —— 对 Box 这类几何就是精确的。</para>
+    /// </summary>
+    public virtual bool TryPick(in ScopeRay localRay, out ScopeHit hit)
+    {
+        hit = default;
+        if (!built)
+            EnsureContent(default);
+
+        if (localVertices.Count == 0)
+            return false;
+
+        Vector3 min = boundsMin;
+        Vector3 max = boundsMax;
+
+        // 退化的轴（例如纯平面）给一点厚度，避免除 0
+        const float Eps = 1e-6f;
+        if (max.X - min.X < Eps) { min.X -= Eps; max.X += Eps; }
+        if (max.Y - min.Y < Eps) { min.Y -= Eps; max.Y += Eps; }
+        if (max.Z - min.Z < Eps) { min.Z -= Eps; max.Z += Eps; }
+
+        Vector3 o = localRay.Origin;
+        Vector3 d = localRay.Direction;
+        float tMin = 0f;
+        float tMax = float.MaxValue;
+
+        for (int a = 0; a < 3; a++)
+        {
+            float da = a == 0 ? d.X : a == 1 ? d.Y : d.Z;
+            float oa = a == 0 ? o.X : a == 1 ? o.Y : o.Z;
+            float lo = a == 0 ? min.X : a == 1 ? min.Y : min.Z;
+            float hi = a == 0 ? max.X : a == 1 ? max.Y : max.Z;
+
+            if (MathF.Abs(da) < 1e-12f)
+            {
+                if (oa < lo || oa > hi)
+                    return false;
+                continue;
+            }
+
+            float t1 = (lo - oa) / da;
+            float t2 = (hi - oa) / da;
+            if (t1 > t2)
+                (t1, t2) = (t2, t1);
+
+            if (t1 > tMin) tMin = t1;
+            if (t2 < tMax) tMax = t2;
+            if (tMin > tMax)
+                return false;
+        }
+
+        if (tMax < 0f)
+            return false;
+
+        // 起点在盒内时取较远的出口面（总得给个前进方向上的命中）
+        float t = tMin > 0f ? tMin : tMax;
+        if (t < 0f)
+            return false;
+
+        hit = new ScopeHit
+        {
+            Target = this,
+            Distance = t,
+            LocalPoint = o + d * t,
+            WorldPoint = Vector3.Zero, // 世界坐标由 Scope.TryPick 填
+            UV = default,
+        };
+        return true;
+    }
+
+    #endregion
 
     /// <summary>
     /// 三向旋转（度）→ 旋转矩阵（行向量约定）：依次绕 X、Y、Z 旋转。

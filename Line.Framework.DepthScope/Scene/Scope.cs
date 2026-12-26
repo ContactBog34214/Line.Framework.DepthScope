@@ -59,4 +59,55 @@ public sealed class Scope : ScopeContainer
 
     /// <summary>手动让版本号 +1（例如外部驱动的数据变了）。</summary>
     public void Invalidate() => version++;
+
+    /// <summary>
+    /// 射线拾取：遍历整棵（可见的）对象树，返回沿射线最近的命中。
+    /// </summary>
+    public bool TryPick(ScopeRay worldRay, out ScopeHit hit)
+    {
+        hit = default;
+        bool found = false;
+        float best = float.MaxValue;
+        PickWalk(this, Matrix4x4.Identity, worldRay, ref found, ref best, ref hit);
+        return found;
+    }
+
+    private static void PickWalk(
+        ScopeObject obj,
+        in Matrix4x4 parentWorld,
+        ScopeRay worldRay,
+        ref bool found,
+        ref float best,
+        ref ScopeHit hit
+    )
+    {
+        if (!obj.Visible)
+            return;
+
+        Matrix4x4 world = obj.GetLocalMatrix() * parentWorld;
+
+        if (Matrix4x4.Invert(world, out var inv))
+        {
+            var localRay = new ScopeRay(
+                Vector3.Transform(worldRay.Origin, inv),
+                Vector3.TransformNormal(worldRay.Direction, inv)
+            );
+
+            if (obj.TryPick(localRay, out var localHit) && localHit.Distance > 0f && localHit.Distance < best)
+            {
+                best = localHit.Distance;
+                localHit.Target = obj;
+                localHit.WorldPoint = worldRay.PointAt(localHit.Distance);
+                hit = localHit;
+                found = true;
+            }
+        }
+
+        if (obj is ScopeContainer container)
+        {
+            var children = container.Children;
+            for (int i = 0; i < children.Count; i++)
+                PickWalk(children[i], world, worldRay, ref found, ref best, ref hit);
+        }
+    }
 }
