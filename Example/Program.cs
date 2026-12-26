@@ -241,8 +241,9 @@ public static class Program
                 Material = new ScopeMaterial { Color = new RgbaFloat(0.9f, 0.9f, 0.9f, 1f) },
             }
         );
+        const float GizmoDistance = 2.2f;
         var gizmoCamera = gizmoScope.Camera;
-        gizmoCamera.Position = new Vector3(0f, 0f, -2.2f);
+        gizmoCamera.Position = -gizmoCamera.Forward * GizmoDistance;
         gizmoCamera.FieldOfView = 55f;
         gizmoCamera.Near = 0.1f;
         gizmoCamera.Far = 20f;
@@ -451,14 +452,18 @@ public static class Program
             if (move.LengthSquared() > 1e-6f && dtSec > 0f)
                 camera.Position += Vector3.Normalize(move) * MoveSpeed * dtSec;
 
-            // 朝向指示器的相机：位置固定，只跟随主相机的旋转
+            // 朝向指示器的相机：旋转跟随主相机，位置放在「主轴原点正前方 D 处」——
+            // 只转旋转的话原点会偏离画面中心（相机绕自己转，绕的不是指示器的原点）。
             gizmoCamera.Rotation = camera.Rotation;
+            gizmoCamera.Position = -camera.Forward * GizmoDistance;
 
             // 轴标签：把轴尖投影到 gizmo 视口里，再换算成根容器坐标摆过去
             foreach (var (label, tip) in axisLabels)
             {
                 if (!gizmoCamera.TryProject(new Vector2(GizmoSize, GizmoSize), tip, out Vector2 p))
                     continue;
+                // 轴几乎指到相机上时投影点会跑出小视口，夹回框内，标签不跑远
+                p = Vector2.Clamp(p, Vector2.Zero, new Vector2(GizmoSize, GizmoSize));
                 Vector2 pos = gizmoOrigin + p - new Vector2(8f, 10f);
                 if (label.Position.Value.Offset != pos)
                     label.Position = new Coord2(pos, Vector2.Zero);

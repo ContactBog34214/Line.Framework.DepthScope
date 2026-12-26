@@ -89,6 +89,23 @@ public sealed class ScopeCamera
         }
     }
 
+    /// <summary>
+    /// 相机朝向（世界空间单位向量）。默认（旋转为零）时是 +Z（朝屏幕里）。
+    /// </summary>
+    public Vector3 Forward
+    {
+        get
+        {
+            // 直接复用与 GetWorldMatrix 相同的旋转顺序，避免两处公式各写各的
+            const float Deg2Rad = MathF.PI / 180f;
+            Matrix4x4 rot =
+                Matrix4x4.CreateRotationZ(rotation.Z * Deg2Rad)
+                * Matrix4x4.CreateRotationY(rotation.Y * Deg2Rad)
+                * Matrix4x4.CreateRotationX(rotation.X * Deg2Rad);
+            return Vector3.Normalize(Vector3.TransformNormal(Vector3.UnitZ, rot));
+        }
+    }
+
     /// <summary>相机世界矩阵（仅平移与旋转，无缩放）。</summary>
     internal Matrix4x4 GetWorldMatrix()
     {
