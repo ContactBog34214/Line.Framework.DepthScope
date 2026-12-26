@@ -1,5 +1,6 @@
 using System.Numerics;
 using Line.Framework.Types;
+using Line.Framework.UI;
 using Line.Framework.DepthScope.Graphics;
 using Line.Framework.DepthScope.Input;
 using Line.Framework.DepthScope.Materials;
@@ -26,6 +27,18 @@ public abstract class ScopeObject
 
     /// <summary>所属容器；<c>null</c> 表示尚未挂到任何容器。</summary>
     public ScopeContainer Parent { get; internal set; }
+
+    /// <summary>本对象所属的根 <see cref="Scope"/>（沿父链找）；未挂在任何 Scope 下时为 <c>null</c>。</summary>
+    public Scope RootScope
+    {
+        get
+        {
+            for (var c = this as ScopeContainer ?? Parent; c != null; c = c.Parent)
+                if (c is Scope s)
+                    return s;
+            return null;
+        }
+    }
 
     #endregion
 
@@ -338,6 +351,39 @@ public abstract class ScopeObject
     private ScopeBuildContext lastContext;
     private Vector3d boundsMin;
     private Vector3d boundsMax;
+
+    /// <summary>
+    /// 从上下文取环境能力（例如 <see cref="Line.Framework.Resource.IResourceProvider"/> 资源管理器）。
+    /// 查找顺序：
+    /// <list type="number">
+    /// <item>所属容器的 <see cref="ScopeContext"/> 链（本容器及其父容器）；</item>
+    /// <item><see cref="Scope.BoundContext"/>（显式绑定的 UI 上下文）；</item>
+    /// <item><paramref name="context"/> 里的渲染 View 上下文（<see cref="ScopeBuildContext.ViewContext"/>）
+    /// <b>仅当 Scope 未绑定 Context</b> 时才会走到这一步。</item>
+    /// </list>
+    /// <para>
+    /// 取不到时不抛异常：只记一次警告（每种能力全局一次），返回 <c>false</c>；
+    /// 由调用方（对象）决定后续行为（通常是不渲染）。
+    /// </para>
+    /// </summary>
+    public bool TryGetCapability<T>(in ScopeBuildContext context, out T value, string consumer = null)
+    {
+        var container = this as ScopeContainer ?? Parent;
+        if (container != null && container.Context.TryGet<T>(out value))
+            return true;
+
+        // Scope 绑定了 Context 后就用绑定的那份：不再看渲染 View 的上下文（“绑定优先于 View”）。
+        var bound = RootScope?.BoundContext;
+        if (bound != null && bound.TryGet<T>(out value))
+            return true;
+
+        if (bound == null && context.ViewContext != null && context.ViewContext.TryGet<T>(out value))
+            return true;
+
+        value = default;
+        ContextCapabilities.WarnOnce<T>(consumer ?? Name ?? GetType().Name);
+        return false;
+    }
 
     /// <summary>
     /// 产出本对象的本地空间顶点。只在内容版本变化（或上下文变了、且 <see cref="DependsOnBuildContext"/> 为 true）时调用。

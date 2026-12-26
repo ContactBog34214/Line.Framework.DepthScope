@@ -1,5 +1,6 @@
 using System.Numerics;
 using Line.Framework.Types;
+using Line.Framework.UI;
 
 namespace Line.Framework.DepthScope.Scene;
 
@@ -67,6 +68,36 @@ public sealed class Scope : ScopeContainer
 
     /// <summary>手动让版本号 +1（例如外部驱动的数据变了）。</summary>
     public void Invalidate() => version++;
+
+    /// <summary>
+    /// 显式绑定到本 Scope 的 UI 上下文；为 <c>null</c> 表示未绑定。
+    /// <para>
+    /// 未绑定时，对象取环境能力会回退到「本次渲染它的 View 的 Context」
+    /// （<see cref="ScopeBuildContext.ViewContext"/>）；
+    /// 本节只是数据，同一个 Scope 可以被多个 View 呈现（每个 View 的 Context 可能不同），
+    /// 所以不绑定时上下文是跟着「那一帧渲染的 View」走的。
+    /// </para>
+    /// </summary>
+    public UIContext BoundContext { get; private set; }
+
+    /// <summary>
+    /// 绑定一个 UI 上下文（通常是 UI 根容器的 <c>Context</c>）：
+    /// 本 Scope 的子树在取环境能力找不到自己的 ScopeContext 时，会到它那里找。
+    /// <para>
+    /// 绑定后不需要再传 View 的上下文；不调用则用渲染时 View 的 Context。
+    /// 绑定变化会触发重渲（对象内容可能依赖上下文）。
+    /// </para>
+    /// </summary>
+    public void BindContext(UIContext context)
+    {
+        if (ReferenceEquals(BoundContext, context))
+            return;
+        BoundContext = context;
+        Invalidate();
+    }
+
+    /// <summary>解除显式绑定：恢复为使用渲染 View 的 Context。</summary>
+    public void UnbindContext() => BindContext(null);
 
     #region 焦点链
 

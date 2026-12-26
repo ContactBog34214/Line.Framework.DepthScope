@@ -15,6 +15,21 @@ public class ScopeContainer : ScopeObject
 {
     private readonly List<ScopeObject> children = [];
 
+    public ScopeContainer()
+    {
+        Context = new ScopeContext(this);
+    }
+
+    /// <summary>
+    /// 本容器独有的上下文（<see cref="ScopeContext"/>）。
+    /// <para>
+    /// 用来统一「一棵 3D 子树的环境能力」：<c>Context.Set&lt;IResourceProvider&gt;(…)</c> 之后，
+    /// 本容器与它的所有后代都能从上下文取到；子容器可以覆盖一个类型。
+    /// 查找顺序见 <see cref="ScopeObject.TryGetCapability{T}"/>。
+    /// </para>
+    /// </summary>
+    public ScopeContext Context { get; }
+
     /// <summary>
     /// 子对象（顺序 = 绘制/遍历顺序）。运行期增删走 <see cref="AddChild"/> / <see cref="RemoveChild"/>；
     /// 构造期可以用 <c>Children = [...]</c> 一次性给齐。

@@ -46,6 +46,7 @@ public sealed class ScopeView : UIContainer
     private long lastCameraVersion = -1;
     private Vector2 lastPixelSize = new(float.NaN, float.NaN);
     private float lastResolutionScale = float.NaN;
+    private UIContext lastViewContext;
 
     /// <param name="device">渲染线程所属设备。</param>
     /// <param name="quadLayout">UI 主渲染器采样纹理用的资源布局（合成 quad 用）。</param>
@@ -264,6 +265,9 @@ public sealed class ScopeView : UIContainer
             return true;
         if (lastCameraVersion != cam.Version)
             return true;
+        // 本 View 的上下文变了（例如环境服务挂上来 / 换根）：对象内容可能依赖上下文 → 重渲。
+        if (!ReferenceEquals(lastViewContext, Context))
+            return true;
         if (renderer.PresentedTextureSet == null)
             return true;
 
@@ -276,13 +280,26 @@ public sealed class ScopeView : UIContainer
         // 渲染分辨率 / 降采样方式都由 resolutionScale 决定，在 ScopeRenderer 里算。
         // 异步模式下槽位还没空出来时这一帧不提交：保持 last* 不变，下一帧还会再试
         // （期间继续呈现上一张已完成的纹理）。
-        if (!renderer.Submit(scope, cam, pixelSize, resolutionScale, rgss, scale))
+        // 本 View 的 Context（沿 UI 父链解析）一并传下去：Scope 未绑定 Context 时，
+        // 3D 对象从它取环境能力（见 ScopeBuildContext.ViewContext）。
+        if (
+            !renderer.Submit(
+                scope,
+                cam,
+                pixelSize,
+                resolutionScale,
+                rgss,
+                scale,
+                Context
+            )
+        )
             return;
 
         lastScopeVersion = scope.Version;
         lastCameraVersion = cam.Version;
         lastPixelSize = pixelSize;
         lastResolutionScale = resolutionScale;
+        lastViewContext = Context;
         dirty = false;
     }
 

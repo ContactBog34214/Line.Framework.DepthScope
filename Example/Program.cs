@@ -102,7 +102,7 @@ public static class Program
 
         // UI 树、ScopeView 与它的 GPU 资源必须在渲染线程（设备线程）上创建。
         gpuModule.OnGpuThread(
-            () => BuildUI(gpuModule, inputModule, ui, rendererModule, resourceModule.Resource),
+            () => BuildUI(gpuModule, inputModule, ui, rendererModule),
             "build UI"
         );
 
@@ -142,8 +142,7 @@ public static class Program
         GPUModule gpuModule,
         InputModule inputModule,
         UIModule ui,
-        UIRendererModule rendererModule,
-        ResourceManager res
+        UIRendererModule rendererModule
     )
     {
         var root = ui.Root;
@@ -386,7 +385,7 @@ public static class Program
         // ---- 性能图表 + FPS / UpdateMs 文字 ----
         var mono = new List<string> { "Cascadia Mono" };
 
-        var perfText = new UIText(res)
+        var perfText = new UIText()
         {
             Name = "PerfText",
             FontId = mono,
@@ -402,7 +401,7 @@ public static class Program
         root.AddChild(perfText);
 
         // 输入 ResolutionScale 的输入框：失焦（Esc / 点到别处）时解析文本并应用
-        var scaleInput = new ScaleInput(res, value =>
+        var scaleInput = new ScaleInput(value =>
         {
             if (value > 0f)
                 view.ResolutionScale = value;
@@ -429,7 +428,7 @@ public static class Program
             Position = new Coord2(new Vector2(470f, 118f), Vector2.Zero),
             Size = new Coord2(new Vector2(130f, 44f), Vector2.Zero),
         };
-        var rgssLabel = new UIText(res)
+        var rgssLabel = new UIText()
         {
             Name = "RGSSButtonLabel",
             FontId = mono,
@@ -452,7 +451,7 @@ public static class Program
         root.AddChild(rgssLabel);
 
         var chart = new PerformanceChart(
-            res,
+            null,
             gpuModule.Device,
             rendererModule.ResourceLayout,
             rendererModule.DefaultResourceSet
@@ -492,7 +491,7 @@ public static class Program
             }
         );
         screen.Root.AddChild(
-            new UIText(res)
+            new UIText()
             {
                 Name = "ScreenTitle",
                 FontId = screenFonts,
@@ -507,7 +506,7 @@ public static class Program
             }
         );
 
-        var screenText = new UIText(res)
+        var screenText = new UIText()
         {
             Name = "ScreenText",
             FontId = screenFonts,
@@ -523,7 +522,7 @@ public static class Program
         screen.Root.AddChild(screenText);
 
         // 输入框：点它可以把内部 UI 的焦点给到它；Screen 聚焦时键盘/文本会转发进来
-        var screenInput = new UIInput(res)
+        var screenInput = new UIInput()
         {
                 Name = "ScreenInput",
                 FontId = screenFonts,
@@ -552,7 +551,7 @@ public static class Program
         };
         screen.Root.AddChild(screenButton);
         screen.Root.AddChild(
-            new UIText(res)
+            new UIText()
             {
                 Name = "ScreenButtonText",
                 FontId = screenFonts,
@@ -611,7 +610,7 @@ public static class Program
 
         UIText MakeAxisLabel(string name, string text, RgbaFloat color)
         {
-            var label = new UIText(res)
+            var label = new UIText()
             {
                 Name = name,
                 FontId = mono,
