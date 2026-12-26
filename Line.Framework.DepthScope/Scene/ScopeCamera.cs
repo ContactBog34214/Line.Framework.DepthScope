@@ -1,6 +1,6 @@
 using System.Numerics;
 
-namespace Line.Framework.DepthScope;
+namespace Line.Framework.DepthScope.Scene;
 
 /// <summary>
 /// 相机：位置 + 三向旋转 + 透视参数。默认朝 +Z（朝屏幕里）看。

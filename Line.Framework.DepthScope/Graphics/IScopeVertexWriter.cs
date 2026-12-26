@@ -1,4 +1,4 @@
-namespace Line.Framework.DepthScope;
+namespace Line.Framework.DepthScope.Graphics;
 
 /// <summary>
 /// 3D 顶点写入器：与 UI 的 <c>IVertexWriter</c> 同款约束 —— 只允许写三角形和四边形。

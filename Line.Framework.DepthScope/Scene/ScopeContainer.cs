@@ -1,4 +1,6 @@
-namespace Line.Framework.DepthScope;
+using Line.Framework.DepthScope.Graphics;
+
+namespace Line.Framework.DepthScope.Scene;
 
 /// <summary>
 /// 3D 容器：唯一能拥有子对象的地方，负责把子对象的顶点收集、变换并合并后提交。

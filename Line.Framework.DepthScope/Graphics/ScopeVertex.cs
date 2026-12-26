@@ -2,7 +2,7 @@ using System.Numerics;
 using System.Runtime.InteropServices;
 using Line.Framework.Types;
 
-namespace Line.Framework.DepthScope;
+namespace Line.Framework.DepthScope.Graphics;
 
 /// <summary>
 /// 3D 顶点：世界/局部空间的位置、法线、顶点色与 UV。

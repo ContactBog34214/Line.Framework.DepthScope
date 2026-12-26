@@ -1,6 +1,6 @@
 using System.Numerics;
 
-namespace Line.Framework.DepthScope;
+namespace Line.Framework.DepthScope.Scene;
 
 /// <summary>
 /// 3D 空间：整棵对象树的根容器（恒等变换 = 世界原点），
