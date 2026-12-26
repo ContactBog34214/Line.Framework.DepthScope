@@ -8,10 +8,12 @@ using Line.Framework.Default.App.Modules.Graphics;
 using Line.Framework.Default.App.Modules.IO;
 using Line.Framework.Default.App.Modules.Resource;
 using Line.Framework.Default.App.Modules.UI;
+using Line.Framework.Default.IO.Input;
 using Line.Framework.Default.UIWidgets;
 using Line.Framework.DepthScope;
 using Line.Framework.Graphics;
 using Line.Framework.IO;
+using Line.Framework.IO.Events;
 using Line.Framework.Resource;
 using Line.Framework.Resource.Graphic;
 using Line.Framework.Types;
@@ -173,14 +175,21 @@ public static class Program
         scope.AddChild(pyramid);
 
         // ---- 3D 视口 ----
+        // TouchMode.All：点它才能拿到焦点（焦点是「锁光标操作视角」的前提）。
         var view = new ScopeView(gpuModule.Device, rendererModule.ResourceLayout, scope)
         {
             Name = "ScopeView",
             Position = new Coord2(new Vector2(40f, 120f), Vector2.Zero),
             Size = new Coord2(new Vector2(780f, 540f), Vector2.Zero),
-            TouchMode = TouchMode.None,
+            TouchMode = TouchMode.All,
         };
         root.AddChild(view);
+
+        // 视口自己的鼠标处理器：LockCursor 需要控件在焦点链上才生效，由它把请求
+        // 转发给根链宿主（窗口的相对鼠标模式）。
+        var viewInput = view.Input.GetOrCreateUIManager();
+        var viewMouse = new UIMouseHandler(viewInput);
+        viewInput.Manager.RegisterHandler(viewMouse);
 
         // ---- 性能图表 + FPS / UpdateMs 文字 ----
         var mono = new List<string> { "Cascadia Mono" };
@@ -221,19 +230,19 @@ public static class Program
         root.AddChild(chart);
 
         // ---- 自由相机输入：WASD 前后左右、Space 上升、Shift 下降、鼠标锁相对模式控制视角 ----
-        // 鼠标锁相对模式（光标被固定，Position 变成增量累加）。Tab 可以释放/重新抓取鼠标。
-        inputModule.EnableMouseRelative = true;
-
+        // 视角只在视口拿到焦点时跟鼠标：点击 3D 视口 → 焦点落到 ScopeView →
+        // viewMouse.LockCursor = true → 窗口进入相对鼠标模式（光标被锁）；按 Tab 清掉
+        // 焦点（或点到视口外）→ 自动解锁光标。未锁定时鼠标照常当指针用。
         var input = inputModule.Legacy;
         var pressed = new HashSet<KeyCode>();
         var keyLock = new object();
-        bool toggleMouseRequested = false;
+        bool releaseRequested = false;
         input.KeyDown += key =>
         {
             lock (keyLock)
                 pressed.Add(key);
             if (key == KeyCode.Tab)
-                toggleMouseRequested = true;
+                releaseRequested = true;
         };
         input.KeyUp += key =>
         {
@@ -247,11 +256,33 @@ public static class Program
                 return pressed.Contains(key);
         }
 
+        static bool IsFocused(UIContainer focusRoot, UIWidget widget)
+        {
+            foreach (var focused in focusRoot.Focus)
+            {
+                for (UIWidget w = focused; w != null; w = w.ParentContainer)
+                    if (ReferenceEquals(w, widget))
+                        return true;
+            }
+            return false;
+        }
+
+        // 视角用原始事件里的鼠标位移增量：相对模式下事件坐标不可用，Delta 才可靠。
+        Vector2 mouseDeltaAccum = Vector2.Zero;
+        var mouseDeltaLock = new object();
+        input.RawEvent += evt =>
+        {
+            if (evt is MouseMotionEvent motion)
+            {
+                lock (mouseDeltaLock)
+                    mouseDeltaAccum += motion.Delta;
+            }
+        };
+
         const float MoveSpeed = 420f; // Scope 单位/秒（= UI offset/秒）
         const float LookSensitivity = 0.12f; // 度/像素
 
         var camera = scope.Camera;
-        Vector2 lastMouse = inputModule.EnableMouseRelative ? input.Mouse.Position : Vector2.Zero;
 
         // ---- 动画 + 帧统计（ui.OnRender 在每帧合成前触发的渲染线程回调） ----
         var clock = Stopwatch.StartNew();
@@ -263,20 +294,28 @@ public static class Program
         {
             long t0 = Stopwatch.GetTimestamp();
 
-            // -- 鼠标视角（相对模式：delta = Position 的逐帧差） --
-            if (toggleMouseRequested)
+            // -- 光标锁定：视口在焦点链上就锁光标，否则释放 --
+            if (releaseRequested)
             {
-                toggleMouseRequested = false;
-                inputModule.EnableMouseRelative = !inputModule.EnableMouseRelative;
-                lastMouse = inputModule.EnableMouseRelative ? input.Mouse.Position : Vector2.Zero;
+                releaseRequested = false;
+                // 焦点清到视口外（(0,0) 处是背景，没有可命中的控件）→ 下一行判定为未聚焦 → 解锁
+                ui.Root.FocusAt(Vector2.Zero);
             }
 
-            if (inputModule.EnableMouseRelative)
-            {
-                Vector2 mousePos = input.Mouse.Position;
-                Vector2 mouseDelta = mousePos - lastMouse;
-                lastMouse = mousePos;
+            bool viewFocused = IsFocused(ui.Root, view);
+            if (viewMouse.LockCursor != viewFocused)
+                viewMouse.LockCursor = viewFocused;
 
+            Vector2 mouseDelta;
+            lock (mouseDeltaLock)
+            {
+                mouseDelta = mouseDeltaAccum;
+                mouseDeltaAccum = Vector2.Zero;
+            }
+
+            // -- 鼠标视角（只在锁定光标时） --
+            if (viewMouse.LockCursor)
+            {
                 // 抓取/释放鼠标的那一刻系统可能补发一次巨大的位移（指针被挪到窗口中心），
                 // 单帧超过这个阈值就当作伪影丢掉，否则视角会突然甩飞。
                 if (mouseDelta.LengthSquared() > 250f * 250f)
