@@ -174,6 +174,17 @@ public static class Program
         pyramid.SetMaterial("base", new ScopeMaterial { Color = new RgbaFloat(0.35f, 0.5f, 0.3f, 1f) });
         scope.AddChild(pyramid);
 
+        // 地面网格：XZ 平面上的等距线，放到物体下方（世界 +Y 向下）
+        var grid = new ScopeGrid
+        {
+            Name = "Grid",
+            CellSize = 80f,
+            HalfCells = 12,
+            LineWidth = 1.5f,
+            Position = new Vector3(0f, 230f, 0f),
+        };
+        scope.AddChild(grid);
+
         // ---- 3D 视口（铺满全屏，后加的 FPS 文字与图表叠在它上面） ----
         // TouchMode.All：点它才能拿到焦点（焦点是「锁光标操作视角」的前提）。
         var view = new ScopeView(gpuModule.Device, rendererModule.ResourceLayout, scope)
