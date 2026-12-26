@@ -49,6 +49,8 @@ public sealed class ScopeScreen : ScopeObject
         this.uiRenderer = uiRenderer ?? throw new ArgumentNullException(nameof(uiRenderer));
         this.size = new DynamicValue<Vector2>(new Vector2(MathF.Max(1f, size.X), MathF.Max(1f, size.Y)));
         root.Name = "ScopeScreen.Root";
+        // 整块屏都可以作为命中目标：子控件优先（前面的挡住后面的），空白处由根容器接住
+        root.TouchMode = TouchMode.All;
         context = new ScopeBuildContext(1f, this.size);
         Material = material;
     }
@@ -120,6 +122,18 @@ public sealed class ScopeScreen : ScopeObject
 
     /// <summary>内容依赖 View 的缩放 / 像素尺寸（分辨率随 View 变）。</summary>
     protected override bool DependsOnBuildContext => true;
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// 失去焦点时清掉内部 UI 子树的位置焦点（与 <c>UIWindow.WhenFocusLost</c> 同款）：
+    /// 否则屏上的输入框会一直保持聚焦（<c>UIInput.FocusedInput</c> 不清空），
+    /// 输入模式（窗口文本输入 / IME）不会自动关闭，键还会继续打进输入框。
+    /// </remarks>
+    public override void WhenFocusLost()
+    {
+        base.WhenFocusLost();
+        root.ClearFocusPosition();
+    }
 
     /// <summary>把 UI 子树合成并渲染到离屏纹理。必须在渲染线程上调用。</summary>
     public void Render()
