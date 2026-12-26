@@ -180,6 +180,12 @@ public abstract class ScopeObject
     /// <summary>产出本对象的本地空间顶点。只在内容版本变化时调用。</summary>
     protected internal abstract void BuildContent(IScopeVertexWriter writer);
 
+    /// <summary>
+    /// 按本地顶点下标取该顶点使用的材质（<c>null</c> = 用对象自己的 <see cref="Material"/> / 继承材质）。
+    /// <para>给「同一个对象里不同部分用不同材质」用（例如 <see cref="ScopeBox"/> 的六个面）。</para>
+    /// </summary>
+    protected internal virtual ScopeMaterial GetVertexMaterial(int vertexIndex) => null;
+
     /// <summary>确认本地顶点缓存是最新的。</summary>
     internal void EnsureContent()
     {

@@ -50,8 +50,14 @@ public sealed class ScopeRenderer : IDisposable
 
     private readonly ScopeVertexSink opaqueVertices = new();
     private readonly ScopeVertexSink transparentVertices = new();
-    private readonly List<TransparentBlock> transparentBlocks = [];
+    private readonly List<Batch> opaqueBatches = [];
+    private readonly List<Batch> transparentBatches = [];
     private readonly ScopeVertexSink arena = new();
+    private readonly Dictionary<ITexture, IResourceSet> textureSets = [];
+    private int batchOrder;
+    private ITexture whiteTexture;
+    private IResourceSet whiteTextureSet;
+    private IResourceLayout meshShaderHintLayout;
 
     // ---- 共享 GPU 资源（首次 Submit 时创建） ----
     private IShader meshVertexShader;
@@ -89,11 +95,14 @@ public sealed class ScopeRenderer : IDisposable
     private int pendingIndex = -1;
     private int presentedIndex = -1;
 
-    private struct TransparentBlock
+    /// <summary>一次绘制：arena 里的一段顶点 + 它用的贴图（null = 默认白纹理）。</summary>
+    private struct Batch
     {
         public int Start;
         public int Count;
+        public ITexture Texture;
         public float DepthSquared;
+        public int Order;
     }
 
     private static readonly RgbaFloat White = new(1f, 1f, 1f, 1f);
@@ -281,10 +290,6 @@ public sealed class ScopeRenderer : IDisposable
 
         // ---- 录制 ----
         commandList ??= device.ResourceFactory.CreateCommandList("ScopeRenderer");
-        int opaqueCount = opaqueVertices.Count;
-        int transparentCount = arena.Count - opaqueCount;
-        int opaqueTriCount = opaqueCount - opaqueCount % 3;
-        int transparentTriCount = transparentCount - transparentCount % 3;
 
         using (commandList.Record())
         {
@@ -293,23 +298,9 @@ public sealed class ScopeRenderer : IDisposable
             commandList.ClearColorTarget(0, new RgbaFloat(0f, 0f, 0f, 0f));
             commandList.ClearDepthTarget(1f);
 
-            if (opaqueTriCount > 0)
-            {
-                commandList.SetPipeline(opaquePipeline);
-                commandList.SetViewport(0f, 0f, renderSize.X, renderSize.Y);
-                commandList.SetGraphicsResourceSet(0, slot.FrameSet);
-                commandList.SetVertexBuffer(0, slot.VertexBuffer);
-                commandList.Draw((uint)opaqueTriCount, 1, 0, 0);
-            }
-
-            if (transparentTriCount > 0)
-            {
-                commandList.SetPipeline(transparentPipeline);
-                commandList.SetViewport(0f, 0f, renderSize.X, renderSize.Y);
-                commandList.SetGraphicsResourceSet(0, slot.FrameSet);
-                commandList.SetVertexBuffer(0, slot.VertexBuffer);
-                commandList.Draw((uint)transparentTriCount, 1, (uint)opaqueCount, 0);
-            }
+            // 按批次画：同材质/同贴图的连续顶点合在一次 Draw，贴图用 set = 1 绑定
+            DrawBatches(slot, opaquePipeline, opaqueBatches, renderSize);
+            DrawBatches(slot, transparentPipeline, transparentBatches, renderSize);
 
             // 2) 还原 / 降采样 pass → 1× 的直通 alpha 目标
             //    （RGSS 时同一遍里做旋转网格 4 点降采样）
@@ -395,28 +386,41 @@ public sealed class ScopeRenderer : IDisposable
 
     #region 合并（CPU）
 
-    /// <summary>把 Scene 的顶点合并成一段世界空间流：前段不透明、后段透明（远→近）。</summary>
+    /// <summary>
+    /// 把 Scene 的顶点合并成一段世界空间流：前段不透明、后段透明（远→近），
+    /// 并生成按（材质/贴图）分好的绘制批次。
+    /// </summary>
     private void Compose(Scope scope, ScopeCamera camera)
     {
         opaqueVertices.Clear();
         transparentVertices.Clear();
-        transparentBlocks.Clear();
+        opaqueBatches.Clear();
+        transparentBatches.Clear();
         arena.Clear();
+        batchOrder = 0;
 
         Vector3 cameraPos = camera.Position;
         Matrix4x4 scopeWorld = scope.GetLocalMatrix();
         Walk(scope, scopeWorld, FallbackMaterial, 1f, cameraPos);
 
-        // 不透明段
+        // 不透明段：直接就是 arena 的前半段（批次里的 Start 已经是最终下标）
         arena.AddRange(opaqueVertices.Span);
 
-        // 透明段：按到相机的距离从远到近
-        transparentBlocks.Sort(static (a, b) => b.DepthSquared.CompareTo(a.DepthSquared));
-        var src = transparentVertices.Span;
-        foreach (var block in transparentBlocks)
+        // 透明段：按到相机的距离从远到近（同深度保持原顺序），并重排到 arena 后半段
+        transparentBatches.Sort(static (a, b) =>
         {
-            for (int i = 0; i < block.Count; i++)
-                arena.Add(src[block.Start + i]);
+            int c = b.DepthSquared.CompareTo(a.DepthSquared);
+            return c != 0 ? c : a.Order.CompareTo(b.Order);
+        });
+        var src = transparentVertices.Span;
+        for (int b = 0; b < transparentBatches.Count; b++)
+        {
+            var batch = transparentBatches[b];
+            int newStart = arena.Count;
+            for (int i = 0; i < batch.Count; i++)
+                arena.Add(src[batch.Start + i]);
+            batch.Start = newStart;
+            transparentBatches[b] = batch;
         }
 
         // 顶点数对齐到 3 的倍数（不足时丢弃尾部，与 UI 的约定一致）
@@ -442,7 +446,7 @@ public sealed class ScopeRenderer : IDisposable
         obj.EnsureContent();
         var verts = obj.LocalVertices;
         if (verts.Length > 0)
-            EmitBlock(verts, world, material, opacity, cameraPos, obj.LocalCenter);
+            EmitBlock(obj, verts, world, material, opacity, cameraPos, obj.LocalCenter);
 
         if (obj is ScopeContainer container)
         {
@@ -453,6 +457,7 @@ public sealed class ScopeRenderer : IDisposable
     }
 
     private void EmitBlock(
+        ScopeObject owner,
         ReadOnlySpan<ScopeVertex> verts,
         in Matrix4x4 world,
         ScopeMaterial material,
@@ -468,14 +473,43 @@ public sealed class ScopeRenderer : IDisposable
         else
             normalMatrix = Matrix4x4.Transpose(inv);
 
-        // 材质色 × 对象不透明度（顶点色自己再乘）
-        RgbaFloat mc = material.Color;
+        Vector3 worldCenter = Vector3.Transform(localCenter, world);
+        float depthSquared = (worldCenter - cameraPos).LengthSquared();
 
-        var target = material.Transparent ? transparentVertices : opaqueVertices;
-        int start = target.Count;
+        ScopeMaterial current = null;
+        Batch batch = default;
+        List<Batch> batchList = null;
+        ScopeVertexSink vertexList = null;
+        bool hasBatch = false;
+
+        void Flush()
+        {
+            if (hasBatch && batch.Count > 0)
+                batchList.Add(batch);
+            hasBatch = false;
+        }
 
         for (int i = 0; i < verts.Length; i++)
         {
+            // 每个顶点可以用自己的材质（例如 ScopeBox 的六个面）；null 回退到对象材质
+            ScopeMaterial m = owner.GetVertexMaterial(i) ?? material;
+            if (!hasBatch || !ReferenceEquals(m, current))
+            {
+                Flush();
+                current = m;
+                batchList = m.Transparent ? transparentBatches : opaqueBatches;
+                vertexList = m.Transparent ? transparentVertices : opaqueVertices;
+                batch = new Batch
+                {
+                    Start = vertexList.Count,
+                    Count = 0,
+                    Texture = m.Texture,
+                    DepthSquared = depthSquared,
+                    Order = batchOrder++,
+                };
+                hasBatch = true;
+            }
+
             ref readonly var v = ref verts[i];
 
             Vector3 p = Vector3.Transform(v.Position, world);
@@ -484,6 +518,7 @@ public sealed class ScopeRenderer : IDisposable
             if (nl > 1e-8f)
                 n /= nl;
 
+            RgbaFloat mc = m.Color;
             var color = new RgbaFloat(
                 v.Color.R * mc.R,
                 v.Color.G * mc.G,
@@ -491,21 +526,58 @@ public sealed class ScopeRenderer : IDisposable
                 v.Color.A * mc.A * opacity
             );
 
-            target.Add(new ScopeVertex(p, n, color, v.UV));
+            vertexList.Add(new ScopeVertex(p, n, color, v.UV));
+            batch.Count++;
         }
 
-        if (material.Transparent)
+        Flush();
+    }
+
+    /// <summary>按批次绘制一段顶点：每批换一次贴图（set = 1），同贴图连续批次复用绑定。</summary>
+    private void DrawBatches(Slot slot, IPipeline pipeline, List<Batch> batches, Vector2 renderSize)
+    {
+        if (batches.Count == 0)
+            return;
+
+        commandList.SetPipeline(pipeline);
+        commandList.SetViewport(0f, 0f, renderSize.X, renderSize.Y);
+        // set 1 = 帧 UBO；set 0 = 贴图（采样器布局必须是第 0 个 —— SDL3 把 slot 直接当采样器槽位）
+        commandList.SetGraphicsResourceSet(1, slot.FrameSet);
+        commandList.SetVertexBuffer(0, slot.VertexBuffer);
+
+        IResourceSet current = null;
+        for (int i = 0; i < batches.Count; i++)
         {
-            Vector3 worldCenter = Vector3.Transform(localCenter, world);
-            transparentBlocks.Add(
-                new TransparentBlock
-                {
-                    Start = start,
-                    Count = target.Count - start,
-                    DepthSquared = (worldCenter - cameraPos).LengthSquared(),
-                }
-            );
+            var b = batches[i];
+            int count = b.Count - b.Count % 3;
+            if (count <= 0)
+                continue;
+
+            var set = GetTextureSet(b.Texture);
+            if (!ReferenceEquals(set, current))
+            {
+                commandList.SetGraphicsResourceSet(0, set);
+                current = set;
+            }
+
+            commandList.Draw((uint)count, 1, (uint)b.Start, 0);
         }
+    }
+
+    /// <summary>按贴图取（并缓存）资源集；null 用 1x1 白纹理兜底。</summary>
+    private IResourceSet GetTextureSet(ITexture texture)
+    {
+        if (texture == null)
+            return whiteTextureSet;
+
+        if (textureSets.TryGetValue(texture, out var set))
+            return set;
+
+        set = device.ResourceFactory.CreateResourceSet(
+            new ResourceSetCreateInfo { Layout = sampleLayout, Texture = texture }
+        );
+        textureSets[texture] = set;
+        return set;
     }
 
     #endregion
@@ -639,13 +711,35 @@ public sealed class ScopeRenderer : IDisposable
 
         var factory = device.ResourceFactory;
 
+        // SDL3 只在创建着色器时统计资源数量：网格着色器用「帧 UBO + 贴图采样器」两份资源
+        meshShaderHintLayout = factory.CreateResourceLayout(
+            new ResourceLayoutCreateInfo
+            {
+                Elements =
+                [
+                    new()
+                    {
+                        Name = "Texture",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "Frame",
+                        Kind = ResourceKind.UniformBuffer,
+                        Stages = ShaderStage.Vertex | ShaderStage.Fragment,
+                        SizeInBytes = FrameUniformBytes,
+                    },
+                ],
+            }
+        );
         meshVertexShader = factory.CreateShader(
             new ShaderCreateInfo
             {
                 Stage = ShaderStage.Vertex,
                 Bytes = Encoding.UTF8.GetBytes(MeshVertexCode),
                 EntryPoint = "main",
-                ResourceLayout = frameLayout,
+                ResourceLayout = meshShaderHintLayout,
             }
         );
         meshFragmentShader = factory.CreateShader(
@@ -654,7 +748,7 @@ public sealed class ScopeRenderer : IDisposable
                 Stage = ShaderStage.Fragment,
                 Bytes = Encoding.UTF8.GetBytes(MeshFragmentCode),
                 EntryPoint = "main",
-                ResourceLayout = frameLayout,
+                ResourceLayout = meshShaderHintLayout,
             }
         );
         fullscreenVertexShader = factory.CreateShader(
@@ -781,7 +875,7 @@ public sealed class ScopeRenderer : IDisposable
             new PipelineCreateInfo
             {
                 Mode = MeshDescription(BlendStateDescription.SingleDisabled, depthOpaque),
-                ResourceLayouts = [frameLayout],
+                ResourceLayouts = [sampleLayout, frameLayout],
             }
         );
 
@@ -789,8 +883,25 @@ public sealed class ScopeRenderer : IDisposable
             new PipelineCreateInfo
             {
                 Mode = MeshDescription(premultipliedBlend, depthTransparent),
-                ResourceLayouts = [frameLayout],
+                ResourceLayouts = [sampleLayout, frameLayout],
             }
+        );
+
+        // 1x1 白纹理：没有贴图的材质用它兜底（着色器总是采样）
+        whiteTexture = factory.CreateTexture(
+            new TextureCreateInfo
+            {
+                Width = 1,
+                Height = 1,
+                Format = PixelFormat.R8G8B8A8UNorm,
+                Usage = TextureUsage.Sampled,
+                MipLevels = 1,
+                ArrayLayers = 1,
+            }
+        );
+        whiteTexture.Update(new byte[] { 255, 255, 255, 255 });
+        whiteTextureSet = factory.CreateResourceSet(
+            new ResourceSetCreateInfo { Layout = sampleLayout, Texture = whiteTexture }
         );
 
         var unpremultiplyRasterizer = new RasterizerStateDescription
@@ -954,6 +1065,16 @@ public sealed class ScopeRenderer : IDisposable
     /// <inheritdoc/>
     public void Dispose()
     {
+        foreach (var set in textureSets.Values)
+            Release(set);
+        textureSets.Clear();
+        Release(whiteTextureSet);
+        Release(whiteTexture);
+        whiteTextureSet = null;
+        whiteTexture = null;
+        Release(meshShaderHintLayout);
+        meshShaderHintLayout = null;
+
         ReleaseSlots();
         Release(fullscreenQuadBuffer);
         Release(commandList);
@@ -996,8 +1117,9 @@ layout(location = 0) out vec4 fsin_Color;
 layout(location = 1) out vec3 fsin_Normal;
 layout(location = 2) out vec2 fsin_UV;
 
-// set = 0 是抽象层统一约定（ResourceLayouts 的下标）。第 0 个布局 = 帧参数 UBO。
-layout(set = 0, binding = 0, std140) uniform Frame
+// set 是 ResourceLayouts 的下标：第 1 个布局 = 帧参数 UBO
+//（第 0 个布局是贴图采样器；SDL3 把 layout 槽位直接当采样器槽位，采样器必须排在最前）。
+layout(set = 1, binding = 0, std140) uniform Frame
 {
     mat4 ViewProj;
     vec4 Light; // xyz = 指向光源的方向，w = 环境光强度
@@ -1020,7 +1142,10 @@ layout(location = 2) in vec2 fsin_UV;
 
 layout(location = 0) out vec4 fsout_Color;
 
-layout(set = 0, binding = 0, std140) uniform Frame
+// set = 0：贴图（没贴图的材质绑 1x1 白纹理，乘法是恒等）
+layout(set = 0, binding = 0) uniform sampler2D _texture;
+
+layout(set = 1, binding = 0, std140) uniform Frame
 {
     mat4 ViewProj;
     vec4 Light;
@@ -1032,8 +1157,12 @@ void main()
     vec3 n = nLen > 1e-4 ? fsin_Normal / nLen : vec3(0.0);
     float ndl = max(dot(n, Light.xyz), 0.0);
     float ambient = clamp(Light.w, 0.0, 1.0);
-    vec3 lit = fsin_Color.rgb * (ambient + (1.0 - ambient) * ndl);
-    float a = clamp(fsin_Color.a, 0.0, 1.0);
+
+    vec4 tex = texture(_texture, fsin_UV);
+    vec3 base = fsin_Color.rgb * tex.rgb;
+    float a = clamp(fsin_Color.a * tex.a, 0.0, 1.0);
+
+    vec3 lit = base * (ambient + (1.0 - ambient) * ndl);
     // 预乘 alpha 输出：场景目标里存的就是预乘结果，由还原 pass 转回直通。
     fsout_Color = vec4(lit * a, a);
 }";

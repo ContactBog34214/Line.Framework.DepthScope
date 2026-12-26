@@ -160,6 +160,22 @@ public static class Program
         };
         scope.AddChild(boxModel);
 
+        // ---- 贴图：解码内嵌的 PNG 并只绑到盒子的 -Z 面（index 5，默认相机看到的那面）----
+        using (var logoStream = Assembly
+            .GetExecutingAssembly()
+            .GetManifestResourceStream("Example.assets.-L-F.png"))
+        {
+            if (logoStream != null)
+            {
+                var logoTex = TextureDecoder.DecodeToTexture(gpuModule.Device, logoStream);
+                boxModel.SetFaceMaterial(5, new ScopeMaterial { Texture = logoTex });
+            }
+            else
+            {
+                Log.Warning("[Example] Embedded texture '-L-F.png' not found.");
+            }
+        }
+
         var ball = new ScopeBall
         {
             Name = "Ball",
