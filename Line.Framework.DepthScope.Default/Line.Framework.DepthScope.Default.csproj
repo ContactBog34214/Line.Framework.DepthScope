@@ -13,6 +13,7 @@
     <Authors>SmellyFish</Authors>
     <Description>Default implementations for Line.Framework.DepthScope (ScopeView, ScreenScopeObject)</Description>
     <PackageOutputPath>./nupkg</PackageOutputPath>
+    <PackageReadmeFile>readme.md</PackageReadmeFile>
     <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
     <RestoreLockedMode>false</RestoreLockedMode>
 
@@ -35,5 +36,8 @@
 
   <ItemGroup>
     <ProjectReference Include="../Line.Framework.DepthScope/Line.Framework.DepthScope.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="../../readme.md" Pack="true" PackagePath="\" Link="readme.md" />
   </ItemGroup>
 </Project>

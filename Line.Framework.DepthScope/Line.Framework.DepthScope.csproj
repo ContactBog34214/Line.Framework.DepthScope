@@ -13,6 +13,7 @@
     <Authors>SmellyFish</Authors>
     <Description>3D scope layer for Line.Framework (Scope / ScopeObject / ScopeView)</Description>
     <PackageOutputPath>./nupkg</PackageOutputPath>
+    <PackageReadmeFile>readme.md</PackageReadmeFile>
     <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
     <RestoreLockedMode>false</RestoreLockedMode>
 
@@ -29,5 +30,8 @@
   </ItemGroup>
   <ItemGroup Condition="!Exists('../../Line.Framework/Line.Framework.csproj')">
     <PackageReference Include="Line.Framework" Version="$(LineFrameworkVersion)" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="../../readme.md" Pack="true" PackagePath="\" Link="readme.md" />
   </ItemGroup>
 </Project>
