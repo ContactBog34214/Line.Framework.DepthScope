@@ -191,6 +191,60 @@ public static class Program
         var viewMouse = new UIMouseHandler(viewInput);
         viewInput.Manager.RegisterHandler(viewMouse);
 
+        // ---- 左上角朝向指示：三个坐标轴（X 红 / Y 绿 / Z 蓝） ----
+        // 用一个小 ScopeView 画另一个 Scope：相机位置固定、旋转跟随主相机，
+        // 所以看到的就是主视角下世界的朝向。
+        var gizmoScope = new Scope { AmbientLight = 0.85f };
+        gizmoScope.AddChild(
+            new ScopeBox
+            {
+                Name = "AxisX",
+                Size = new Vector3(1f, 0.12f, 0.12f),
+                Position = new Vector3(0.5f, 0f, 0f),
+                Material = new ScopeMaterial { Color = new RgbaFloat(1f, 0.3f, 0.3f, 1f) },
+            }
+        );
+        gizmoScope.AddChild(
+            new ScopeBox
+            {
+                Name = "AxisY",
+                Size = new Vector3(0.12f, 1f, 0.12f),
+                Position = new Vector3(0f, 0.5f, 0f),
+                Material = new ScopeMaterial { Color = new RgbaFloat(0.35f, 1f, 0.4f, 1f) },
+            }
+        );
+        gizmoScope.AddChild(
+            new ScopeBox
+            {
+                Name = "AxisZ",
+                Size = new Vector3(0.12f, 0.12f, 1f),
+                Position = new Vector3(0f, 0f, 0.5f),
+                Material = new ScopeMaterial { Color = new RgbaFloat(0.4f, 0.6f, 1f, 1f) },
+            }
+        );
+        gizmoScope.AddChild(
+            new ScopeBall
+            {
+                Name = "Origin",
+                Radius = 0.09f,
+                Material = new ScopeMaterial { Color = new RgbaFloat(0.9f, 0.9f, 0.9f, 1f) },
+            }
+        );
+        var gizmoCamera = gizmoScope.Camera;
+        gizmoCamera.Position = new Vector3(0f, 0f, -2.2f);
+        gizmoCamera.FieldOfView = 55f;
+        gizmoCamera.Near = 0.1f;
+        gizmoCamera.Far = 20f;
+
+        var gizmoView = new ScopeView(gpuModule.Device, rendererModule.ResourceLayout, gizmoScope)
+        {
+            Name = "AxisGizmo",
+            Position = new Coord2(new Vector2(16f, 16f), Vector2.Zero),
+            Size = new Coord2(new Vector2(110f, 110f), Vector2.Zero),
+            TouchMode = TouchMode.None,
+        };
+        root.AddChild(gizmoView);
+
         // ---- 性能图表 + FPS / UpdateMs 文字 ----
         var mono = new List<string> { "Cascadia Mono" };
 
@@ -203,7 +257,7 @@ public static class Program
             XAlignment = Alignment.Left,
             YAlignment = Alignment.Left,
             Text = "-- FPS\n-- ms",
-            Position = new Coord2(new Vector2(24f, 20f), Vector2.Zero),
+            Position = new Coord2(new Vector2(140f, 20f), Vector2.Zero),
             Size = new Coord2(new Vector2(360f, 90f), Vector2.Zero),
             TouchMode = TouchMode.None,
         };
@@ -328,29 +382,36 @@ public static class Program
                 camera.Rotation = new Vector3(pitch, yaw, 0f);
             }
 
-            // -- WASD / Space / Shift：水平前后左右 + 世界上下 --
+            // -- WASD 只改水平面（Y 强制为 0）；上下只由 Space / Shift 控制 --
             float dtSec = Math.Clamp((float)(dt / 1000.0), 0f, 0.1f);
             float yawRad = camera.Rotation.Y * (MathF.PI / 180f);
             // 相机 yaw=0 时朝 +Z（屏幕里），+X 朝右
             Vector3 forward = new(MathF.Sin(yawRad), 0f, MathF.Cos(yawRad));
             Vector3 right = new(MathF.Cos(yawRad), 0f, -MathF.Sin(yawRad));
 
-            Vector3 move = Vector3.Zero;
+            Vector3 horizontal = Vector3.Zero;
             if (IsPressed(KeyCode.W))
-                move += forward;
+                horizontal += forward;
             if (IsPressed(KeyCode.S))
-                move -= forward;
+                horizontal -= forward;
             if (IsPressed(KeyCode.D))
-                move += right;
+                horizontal += right;
             if (IsPressed(KeyCode.A))
-                move -= right;
-            if (IsPressed(KeyCode.Space))
-                move -= Vector3.UnitY; // 上升（世界 +Y 向下）
-            if (IsPressed(KeyCode.LShift) || IsPressed(KeyCode.RShift))
-                move += Vector3.UnitY;
+                horizontal -= right;
+            horizontal.Y = 0f;
 
+            Vector3 vertical = Vector3.Zero;
+            if (IsPressed(KeyCode.Space))
+                vertical -= Vector3.UnitY; // 上升（世界 +Y 向下）
+            if (IsPressed(KeyCode.LShift) || IsPressed(KeyCode.RShift))
+                vertical += Vector3.UnitY;
+
+            Vector3 move = horizontal + vertical;
             if (move.LengthSquared() > 1e-6f && dtSec > 0f)
                 camera.Position += Vector3.Normalize(move) * MoveSpeed * dtSec;
+
+            // 朝向指示器的相机：位置固定，只跟随主相机的旋转
+            gizmoCamera.Rotation = camera.Rotation;
 
             float t = (float)clock.Elapsed.TotalSeconds;
             boxModel.Rotation = new Vector3(t * 25f, t * 40f, 0f);
