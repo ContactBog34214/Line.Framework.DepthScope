@@ -77,7 +77,7 @@ public static class Program
 
         // UI 树、ScopeView 与它的 GPU 资源必须在渲染线程（设备线程）上创建。
         gpuModule.OnGpuThread(
-            () => BuildUI(gpuModule, ui, rendererModule, resourceModule.Resource),
+            () => BuildUI(gpuModule, inputModule, ui, rendererModule, resourceModule.Resource),
             "build UI"
         );
 
@@ -108,6 +108,7 @@ public static class Program
 
     private static void BuildUI(
         GPUModule gpuModule,
+        InputModule inputModule,
         UIModule ui,
         UIRendererModule rendererModule,
         ResourceManager res
@@ -219,6 +220,39 @@ public static class Program
         };
         root.AddChild(chart);
 
+        // ---- 自由相机输入：WASD 前后左右、Space 上升、Shift 下降、鼠标锁相对模式控制视角 ----
+        // 鼠标锁相对模式（光标被固定，Position 变成增量累加）。Tab 可以释放/重新抓取鼠标。
+        inputModule.EnableMouseRelative = true;
+
+        var input = inputModule.Legacy;
+        var pressed = new HashSet<KeyCode>();
+        var keyLock = new object();
+        bool toggleMouseRequested = false;
+        input.KeyDown += key =>
+        {
+            lock (keyLock)
+                pressed.Add(key);
+            if (key == KeyCode.Tab)
+                toggleMouseRequested = true;
+        };
+        input.KeyUp += key =>
+        {
+            lock (keyLock)
+                pressed.Remove(key);
+        };
+
+        bool IsPressed(KeyCode key)
+        {
+            lock (keyLock)
+                return pressed.Contains(key);
+        }
+
+        const float MoveSpeed = 420f; // Scope 单位/秒（= UI offset/秒）
+        const float LookSensitivity = 0.12f; // 度/像素
+
+        var camera = scope.Camera;
+        Vector2 lastMouse = inputModule.EnableMouseRelative ? input.Mouse.Position : Vector2.Zero;
+
         // ---- 动画 + 帧统计（ui.OnRender 在每帧合成前触发的渲染线程回调） ----
         var clock = Stopwatch.StartNew();
         int frames = 0;
@@ -228,6 +262,55 @@ public static class Program
         ui.OnRender += dt =>
         {
             long t0 = Stopwatch.GetTimestamp();
+
+            // -- 鼠标视角（相对模式：delta = Position 的逐帧差） --
+            if (toggleMouseRequested)
+            {
+                toggleMouseRequested = false;
+                inputModule.EnableMouseRelative = !inputModule.EnableMouseRelative;
+                lastMouse = inputModule.EnableMouseRelative ? input.Mouse.Position : Vector2.Zero;
+            }
+
+            if (inputModule.EnableMouseRelative)
+            {
+                Vector2 mousePos = input.Mouse.Position;
+                Vector2 mouseDelta = mousePos - lastMouse;
+                lastMouse = mousePos;
+
+                // 抓取/释放鼠标的那一刻系统可能补发一次巨大的位移（指针被挪到窗口中心），
+                // 单帧超过这个阈值就当作伪影丢掉，否则视角会突然甩飞。
+                if (mouseDelta.LengthSquared() > 250f * 250f)
+                    mouseDelta = Vector2.Zero;
+
+                Vector3 rot = camera.Rotation;
+                float yaw = rot.Y + mouseDelta.X * LookSensitivity;
+                float pitch = Math.Clamp(rot.X - mouseDelta.Y * LookSensitivity, -89f, 89f);
+                camera.Rotation = new Vector3(pitch, yaw, 0f);
+            }
+
+            // -- WASD / Space / Shift：水平前后左右 + 世界上下 --
+            float dtSec = Math.Clamp((float)(dt / 1000.0), 0f, 0.1f);
+            float yawRad = camera.Rotation.Y * (MathF.PI / 180f);
+            // 相机 yaw=0 时朝 +Z（屏幕里），+X 朝右
+            Vector3 forward = new(MathF.Sin(yawRad), 0f, MathF.Cos(yawRad));
+            Vector3 right = new(MathF.Cos(yawRad), 0f, -MathF.Sin(yawRad));
+
+            Vector3 move = Vector3.Zero;
+            if (IsPressed(KeyCode.W))
+                move += forward;
+            if (IsPressed(KeyCode.S))
+                move -= forward;
+            if (IsPressed(KeyCode.D))
+                move += right;
+            if (IsPressed(KeyCode.A))
+                move -= right;
+            if (IsPressed(KeyCode.Space))
+                move -= Vector3.UnitY; // 上升（世界 +Y 向下）
+            if (IsPressed(KeyCode.LShift) || IsPressed(KeyCode.RShift))
+                move += Vector3.UnitY;
+
+            if (move.LengthSquared() > 1e-6f && dtSec > 0f)
+                camera.Position += Vector3.Normalize(move) * MoveSpeed * dtSec;
 
             float t = (float)clock.Elapsed.TotalSeconds;
             boxModel.Rotation = new Vector3(t * 25f, t * 40f, 0f);
