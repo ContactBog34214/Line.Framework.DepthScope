@@ -172,7 +172,7 @@ public static class Program
         boxHandler.HitDown += (_, _, _) =>
         {
             boxMat.Color =
-                boxMat.Color.B > 0.9f
+                boxMat.Color.Value.B > 0.9f
                     ? new RgbaFloat(0.9f, 0.3f, 0.8f, 1f)
                     : new RgbaFloat(0.45f, 0.55f, 1f, 1f);
         };
@@ -712,7 +712,7 @@ public static class Program
             if (viewFocused)
             {
                 float dtSec = Math.Clamp((float)(dt / 1000.0), 0f, 0.1f);
-                float yawRad = camera.Rotation.Y * (MathF.PI / 180f);
+                float yawRad = camera.Rotation.Value.Y * (MathF.PI / 180f);
                 // 相机 yaw=0 时朝 +Z（屏幕里），+X 朝右
                 Vector3 forward = new(MathF.Sin(yawRad), 0f, MathF.Cos(yawRad));
                 Vector3 right = new(MathF.Cos(yawRad), 0f, -MathF.Sin(yawRad));
@@ -764,7 +764,15 @@ public static class Program
             // 容器整组旋转（子对象的位置/朝向都跟着转）
             cluster.Rotation = new Vector3(0f, t * 55f, t * 18f);
 
-            // 十字准心跟随屏上的指针位置
+            // 十字准心：每帧用当前指针（UI 空间）做一次拾取，更新屏上的准心位置
+            // （不依赖鼠标移动事件：锁光标 / 程序改光标位置时也能跟手）
+            Vector2 pointerUi = inputModule.Legacy.CursorPosition;
+            ScopeHit screenHit = default;
+            bool pointerOnScreen = false;
+            if (view.TryGetRay(pointerUi, out var pointerRay) && scope.TryPick(pointerRay, out screenHit))
+                pointerOnScreen = ReferenceEquals(screenHit.Target, screen);
+            screen.SetPointer(pointerOnScreen, pointerOnScreen ? screenHit.UV : screen.PointerUV);
+
             if (screen.PointerInside)
             {
                 Vector2 p = screen.PointerUV * screen.Size;

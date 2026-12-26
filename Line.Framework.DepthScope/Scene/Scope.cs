@@ -1,4 +1,5 @@
 using System.Numerics;
+using Line.Framework.Types;
 
 namespace Line.Framework.DepthScope.Scene;
 
@@ -21,38 +22,45 @@ public sealed class Scope : ScopeContainer
     public ScopeCamera Camera { get; } = new();
 
     /// <summary>
-    /// 光照方向：<b>指向光源</b>的世界空间方向（会归一化）。
+    /// 光照方向：<b>指向光源</b>的世界空间方向（合并时会归一化）。
     /// 默认光从左上方打来（+Y 向下，所以光源在上方 = Y 为负）。
     /// </summary>
-    public Vector3 LightDirection
+    public DynamicValue<Vector3> LightDirection
     {
         get => lightDirection;
         set
         {
-            if (lightDirection == value)
+            if (ReferenceEquals(lightDirection, value))
                 return;
-            lightDirection = value;
+            if (lightDirection != null)
+                lightDirection.OnChange -= HandleChanged;
+            lightDirection = value ?? new(new Vector3(0.3f, -0.7f, -0.5f));
+            lightDirection.OnChange += HandleChanged;
             version++;
         }
     }
 
-    private Vector3 lightDirection = new(0.3f, -0.7f, -0.5f);
+    private DynamicValue<Vector3> lightDirection = new(new Vector3(0.3f, -0.7f, -0.5f));
 
-    /// <summary>环境光强度（0..1）：法线背向光源时保留的最小亮度。</summary>
-    public float AmbientLight
+    /// <summary>环境光强度（0..1，读取时夹取）：法线背向光源时保留的最小亮度。</summary>
+    public DynamicValue<float> AmbientLight
     {
         get => ambient;
         set
         {
-            float v = Math.Clamp(value, 0f, 1f);
-            if (ambient == v)
+            if (ReferenceEquals(ambient, value))
                 return;
-            ambient = v;
+            if (ambient != null)
+                ambient.OnChange -= HandleChanged;
+            ambient = value ?? new(0.35f);
+            ambient.OnChange += HandleChanged;
             version++;
         }
     }
 
-    private float ambient = 0.35f;
+    private DynamicValue<float> ambient = new(0.35f);
+
+    private void HandleChanged<T>(T _) => version++;
 
     /// <inheritdoc/>
     public override void NotifyChanged() => version++;

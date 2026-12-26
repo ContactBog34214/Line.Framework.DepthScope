@@ -1,4 +1,5 @@
 using System.Numerics;
+using Line.Framework.Types;
 
 namespace Line.Framework.DepthScope.Scene;
 
@@ -12,24 +13,27 @@ namespace Line.Framework.DepthScope.Scene;
 public sealed class ScopeCamera
 {
     private long version;
-    private Vector3 position;
-    private Vector3 rotation;
-    private float fieldOfView = 60f;
-    private float near = 1f;
-    private float far = 10000f;
+    private DynamicValue<Vector3> position = new(Vector3.Zero);
+    private DynamicValue<Vector3> rotation = new(Vector3.Zero);
+    private DynamicValue<float> fieldOfView = new(60f);
+    private DynamicValue<float> near = new(1f);
+    private DynamicValue<float> far = new(10000f);
 
     /// <summary>本相机的版本号：参数每变一次 +1。</summary>
     public long Version => version;
 
     /// <summary>世界空间位置。</summary>
-    public Vector3 Position
+    public DynamicValue<Vector3> Position
     {
         get => position;
         set
         {
-            if (position == value)
+            if (ReferenceEquals(position, value))
                 return;
-            position = value;
+            if (position != null)
+                position.OnChange -= HandleChanged;
+            position = value ?? new(Vector3.Zero);
+            position.OnChange += HandleChanged;
             version++;
         }
     }
@@ -38,59 +42,70 @@ public sealed class ScopeCamera
     /// 三向旋转（度）：依次绕 X（俯仰）、Y（水平转向）、Z（滚转）旋转。
     /// <para>所以 <c>(俯仰, 水平角, 0)</c> 就是第一人称相机：转向不会带出倾侧。</para>
     /// </summary>
-    public Vector3 Rotation
+    public DynamicValue<Vector3> Rotation
     {
         get => rotation;
         set
         {
-            if (rotation == value)
+            if (ReferenceEquals(rotation, value))
                 return;
-            rotation = value;
+            if (rotation != null)
+                rotation.OnChange -= HandleChanged;
+            rotation = value ?? new(Vector3.Zero);
+            rotation.OnChange += HandleChanged;
             version++;
         }
     }
 
-    /// <summary>纵向视场角（度）。</summary>
-    public float FieldOfView
+    /// <summary>纵向视场角（度，取值时会夹到 1..179）。</summary>
+    public DynamicValue<float> FieldOfView
     {
         get => fieldOfView;
         set
         {
-            float v = Math.Clamp(value, 1f, 179f);
-            if (fieldOfView == v)
+            if (ReferenceEquals(fieldOfView, value))
                 return;
-            fieldOfView = v;
+            if (fieldOfView != null)
+                fieldOfView.OnChange -= HandleChanged;
+            fieldOfView = value ?? new(60f);
+            fieldOfView.OnChange += HandleChanged;
             version++;
         }
     }
 
-    /// <summary>近裁剪面距离（与 Scope 坐标同单位，必须 &gt; 0）。</summary>
-    public float Near
+    /// <summary>近裁剪面距离（与 Scope 坐标同单位，取值时至少 0.001）。</summary>
+    public DynamicValue<float> Near
     {
         get => near;
         set
         {
-            float v = MathF.Max(value, 0.001f);
-            if (near == v)
+            if (ReferenceEquals(near, value))
                 return;
-            near = v;
+            if (near != null)
+                near.OnChange -= HandleChanged;
+            near = value ?? new(1f);
+            near.OnChange += HandleChanged;
             version++;
         }
     }
 
-    /// <summary>远裁剪面距离（必须大于 <see cref="Near"/>）。</summary>
-    public float Far
+    /// <summary>远裁剪面距离（取值时保证大于 <see cref="Near"/>）。</summary>
+    public DynamicValue<float> Far
     {
         get => far;
         set
         {
-            float v = MathF.Max(value, near + 0.001f);
-            if (far == v)
+            if (ReferenceEquals(far, value))
                 return;
-            far = v;
+            if (far != null)
+                far.OnChange -= HandleChanged;
+            far = value ?? new(10000f);
+            far.OnChange += HandleChanged;
             version++;
         }
     }
+
+    private void HandleChanged<T>(T _) => version++;
 
     /// <summary>
     /// 相机朝向（世界空间单位向量）。默认（旋转为零）时是 +Z（朝屏幕里）。
@@ -102,7 +117,7 @@ public sealed class ScopeCamera
             // 与 GetWorldMatrix 共用同一个旋转矩阵，避免两处公式各写各的
             Vector3 f = Vector3.TransformNormal(
                 Vector3.UnitZ,
-                ScopeObject.RotationFromEuler(rotation)
+                ScopeObject.RotationFromEuler(rotation.Value)
             );
             return Vector3.Normalize(f);
         }
@@ -110,7 +125,7 @@ public sealed class ScopeCamera
 
     /// <summary>相机世界矩阵（仅平移与旋转，无缩放）。</summary>
     internal Matrix4x4 GetWorldMatrix() =>
-        ScopeObject.RotationFromEuler(rotation) * Matrix4x4.CreateTranslation(position);
+        ScopeObject.RotationFromEuler(rotation.Value) * Matrix4x4.CreateTranslation(position.Value);
 
     /// <summary>
     /// 世界坐标 → 视口像素坐标（左上原点、y 向下）。
@@ -186,9 +201,10 @@ public sealed class ScopeCamera
         float aspect = viewportSize.Y > 0.001f
             ? viewportSize.X / viewportSize.Y
             : 1f;
-        float t = MathF.Tan(fieldOfView * (MathF.PI / 180f) * 0.5f);
-        float f = far;
-        float n = near;
+        float fov = Math.Clamp(fieldOfView.Value, 1f, 179f);
+        float n = MathF.Max(near.Value, 0.001f);
+        float f = MathF.Max(far.Value, n + 0.001f);
+        float t = MathF.Tan(fov * (MathF.PI / 180f) * 0.5f);
 
         // 行向量：clip = v * P
         //   x: x / (aspect * tanHalf)

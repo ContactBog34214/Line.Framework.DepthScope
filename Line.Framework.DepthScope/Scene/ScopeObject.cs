@@ -29,21 +29,26 @@ public abstract class ScopeObject
 
     #endregion
 
-    #region 变换
+    #region 变换（DynamicValue：可 SetValue 触发重渲，也可挂 lambda 每帧求值）
 
-    private Vector3 position;
-    private Vector3 rotation;
-    private Vector3 scale = Vector3.One;
+    private DynamicValue<Vector3> position = new(Vector3.Zero);
+    private DynamicValue<Vector3> rotation = new(Vector3.Zero);
+    private DynamicValue<Vector3> scale = new(Vector3.One);
+    private DynamicValue<bool> visible = new(true, false);
+    private DynamicValue<float> opacity = new(1f);
 
     /// <summary>本地位置（相对父容器原点）。</summary>
-    public Vector3 Position
+    public DynamicValue<Vector3> Position
     {
         get => position;
         set
         {
-            if (position == value)
+            if (ReferenceEquals(position, value))
                 return;
-            position = value;
+            if (position != null)
+                position.OnChange -= HandleChanged;
+            position = value ?? new(Vector3.Zero);
+            position.OnChange += HandleChanged;
             NotifyChanged();
         }
     }
@@ -55,61 +60,70 @@ public abstract class ScopeObject
     /// 先在本地的 X（右）轴上俯仰，再绕世界 Y 轴转向 —— 不会因为转向而带出倾侧。
     /// </para>
     /// </summary>
-    public Vector3 Rotation
+    public DynamicValue<Vector3> Rotation
     {
         get => rotation;
         set
         {
-            if (rotation == value)
+            if (ReferenceEquals(rotation, value))
                 return;
-            rotation = value;
+            if (rotation != null)
+                rotation.OnChange -= HandleChanged;
+            rotation = value ?? new(Vector3.Zero);
+            rotation.OnChange += HandleChanged;
             NotifyChanged();
         }
     }
 
     /// <summary>本地缩放（普通倍数，同时作用于自身几何与子对象的位置）。</summary>
-    public Vector3 Scale
+    public DynamicValue<Vector3> Scale
     {
         get => scale;
         set
         {
-            if (scale == value)
+            if (ReferenceEquals(scale, value))
                 return;
-            scale = value;
+            if (scale != null)
+                scale.OnChange -= HandleChanged;
+            scale = value ?? new(Vector3.One);
+            scale.OnChange += HandleChanged;
             NotifyChanged();
         }
     }
 
     /// <summary>是否可见（不可见的整棵子树不参与绘制）。</summary>
-    public bool Visible
+    public DynamicValue<bool> Visible
     {
         get => visible;
         set
         {
-            if (visible == value)
+            if (ReferenceEquals(visible, value))
                 return;
-            visible = value;
+            if (visible != null)
+                visible.OnChange -= HandleChanged;
+            visible = value ?? new(true, false);
+            visible.OnChange += HandleChanged;
             NotifyChanged();
         }
     }
 
-    private bool visible = true;
-
-    private float opacity = 1f;
-
-    /// <summary>自身不透明度（沿父链累乘后乘进顶点 alpha）。</summary>
-    public float Opacity
+    /// <summary>自身不透明度（沿父链累乘后乘进顶点 alpha，合并时夹到 0..1）。</summary>
+    public DynamicValue<float> Opacity
     {
         get => opacity;
         set
         {
-            float v = Math.Clamp(value, 0f, 1f);
-            if (opacity == v)
+            if (ReferenceEquals(opacity, value))
                 return;
-            opacity = v;
+            if (opacity != null)
+                opacity.OnChange -= HandleChanged;
+            opacity = value ?? new(1f);
+            opacity.OnChange += HandleChanged;
             NotifyChanged();
         }
     }
+
+    private void HandleChanged<T>(T _) => NotifyChanged();
 
     private ScopeMaterial material;
     private ScopeMaterial subscribedMaterial;
@@ -138,9 +152,9 @@ public abstract class ScopeObject
 
     /// <summary>本地 → 父空间的变换矩阵（缩放 → 旋转 → 平移）。</summary>
     public Matrix4x4 GetLocalMatrix() =>
-        Matrix4x4.CreateScale(scale)
-        * RotationFromEuler(rotation)
-        * Matrix4x4.CreateTranslation(position);
+        Matrix4x4.CreateScale(scale.Value)
+        * RotationFromEuler(rotation.Value)
+        * Matrix4x4.CreateTranslation(position.Value);
 
     /// <summary>世界矩阵（本地 → 世界：沿父链把各级局部矩阵乘起来）。</summary>
     public Matrix4x4 GetWorldMatrix()

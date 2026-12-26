@@ -34,7 +34,7 @@ public sealed class ScopeScreen : ScopeObject
     private readonly UIRootContainer root = new();
     private readonly ScopeMaterial material = new() { Unlit = true };
 
-    private Vector2 size;
+    private DynamicValue<Vector2> size = new(new Vector2(256f, 256f));
     private ScopeBuildContext context;
     private IRenderTarget target;
     private PixelFormat targetFormat;
@@ -46,7 +46,7 @@ public sealed class ScopeScreen : ScopeObject
     {
         this.device = device ?? throw new ArgumentNullException(nameof(device));
         this.uiRenderer = uiRenderer ?? throw new ArgumentNullException(nameof(uiRenderer));
-        this.size = new Vector2(MathF.Max(1f, size.X), MathF.Max(1f, size.Y));
+        this.size = new DynamicValue<Vector2>(new Vector2(MathF.Max(1f, size.X), MathF.Max(1f, size.Y)));
         root.Name = "ScopeScreen.Root";
         context = new ScopeBuildContext(1f, this.size);
         Material = material;
@@ -73,18 +73,22 @@ public sealed class ScopeScreen : ScopeObject
     }
 
     /// <summary>屏幕的世界尺寸（= UI 子树的设计分辨率；离屏分辨率按 View 像素尺寸换算）。</summary>
-    public Vector2 Size
+    public DynamicValue<Vector2> Size
     {
         get => size;
         set
         {
-            var v = new Vector2(MathF.Max(1f, value.X), MathF.Max(1f, value.Y));
-            if (size == v)
+            if (ReferenceEquals(size, value))
                 return;
-            size = v;
+            if (size != null)
+                size.OnChange -= HandleSizeChanged;
+            size = value ?? new(new Vector2(256f, 256f));
+            size.OnChange += HandleSizeChanged;
             InvalidateContent();
         }
     }
+
+    private void HandleSizeChanged(Vector2 _) => InvalidateContent();
 
     /// <summary>内容依赖 View 的缩放 / 像素尺寸（分辨率随 View 变）。</summary>
     protected override bool DependsOnBuildContext => true;
@@ -109,23 +113,25 @@ public sealed class ScopeScreen : ScopeObject
     /// </summary>
     private Vector2 ResolveResolution(out float layoutScale)
     {
+        Vector2 sz = size.Value;
+        sz = new Vector2(MathF.Max(1f, sz.X), MathF.Max(1f, sz.Y));
         Vector2 viewPx = context.PixelSize;
         float longView = MathF.Max(viewPx.X, viewPx.Y);
         if (!(longView >= 1f))
-            longView = MathF.Max(size.X, size.Y);
+            longView = MathF.Max(sz.X, sz.Y);
 
-        if (size.X >= size.Y)
+        if (sz.X >= sz.Y)
         {
             float w = MathF.Max(1f, MathF.Ceiling(longView));
-            float h = MathF.Max(1f, MathF.Ceiling(w * size.Y / size.X));
-            layoutScale = w / size.X;
+            float h = MathF.Max(1f, MathF.Ceiling(w * sz.Y / sz.X));
+            layoutScale = w / sz.X;
             return new Vector2(w, h);
         }
         else
         {
             float h = MathF.Max(1f, MathF.Ceiling(longView));
-            float w = MathF.Max(1f, MathF.Ceiling(h * size.X / size.Y));
-            layoutScale = h / size.Y;
+            float w = MathF.Max(1f, MathF.Ceiling(h * sz.X / sz.Y));
+            layoutScale = h / sz.Y;
             return new Vector2(w, h);
         }
     }
@@ -191,8 +197,9 @@ public sealed class ScopeScreen : ScopeObject
             return false;
 
         Vector3 p = localRay.Origin + localRay.Direction * t;
-        float hw = size.X * 0.5f;
-        float hh = size.Y * 0.5f;
+        Vector2 sz = size.Value;
+        float hw = sz.X * 0.5f;
+        float hh = sz.Y * 0.5f;
         if (p.X < -hw || p.X > hw || p.Y < -hh || p.Y > hh)
             return false;
 
@@ -201,7 +208,7 @@ public sealed class ScopeScreen : ScopeObject
             Target = this,
             Distance = t,
             LocalPoint = p,
-            UV = new Vector2((p.X + hw) / size.X, (p.Y + hh) / size.Y),
+            UV = new Vector2((p.X + hw) / MathF.Max(sz.X, 1e-6f), (p.Y + hh) / MathF.Max(sz.Y, 1e-6f)),
         };
         return true;
     }
@@ -212,8 +219,9 @@ public sealed class ScopeScreen : ScopeObject
         // 记下 View 的缩放 / 渲染像素尺寸，Render() 里按它决定离屏分辨率
         this.context = context;
 
-        float hw = size.X * 0.5f;
-        float hh = size.Y * 0.5f;
+        Vector2 sz = size.Value;
+        float hw = sz.X * 0.5f;
+        float hh = sz.Y * 0.5f;
         var white = new RgbaFloat(1f, 1f, 1f, 1f);
         var normal = new Vector3(0f, 0f, -1f); // 朝 -Z（默认相机方向）；Unlit 材质下会被置零
 

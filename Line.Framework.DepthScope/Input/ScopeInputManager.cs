@@ -66,11 +66,14 @@ public sealed class ScopeInputManager
     /// <summary>是否接收某个事件；返回 false 时本级及其子树都收不到。</summary>
     public Func<ScopeInputManager, IWindowEvent, bool> AcceptEvent { get; set; }
 
-    /// <summary>最近一次事件的 UI 指针坐标（未收到事件前为 (0,0)）。</summary>
-    public Vector2 PointerPoint => pointerPoint;
+    /// <summary>
+    /// 当前 UI 指针坐标：有 pointerPosition 提供者时用它（实时虚拟指针，程序改光标位置也能立刻反映），
+    /// 否则退回最近一次事件的坐标。
+    /// </summary>
+    public Vector2 PointerPoint => pointerPosition?.Invoke() ?? pointerPoint;
 
-    /// <summary>是否已经收到过指针事件。</summary>
-    public bool HasPointer => hasPointer;
+    /// <summary>是否已经能拿到指针位置（收到过事件，或提供了 pointerPosition）。</summary>
+    public bool HasPointer => hasPointer || pointerPosition != null;
 
     /// <summary>
     /// 把根管理器接到输入源上：订阅 <see cref="InputManager.RawEvent"/>，
@@ -167,13 +170,13 @@ public sealed class ScopeInputManager
         ray = default;
 
         var m = this;
-        while (m != null && (m.rayLookup == null || !m.hasPointer))
+        while (m != null && (m.rayLookup == null || !m.HasPointer))
             m = m.Parent;
 
         if (m == null)
             return false;
 
-        return m.rayLookup(m.pointerPoint, out ray);
+        return m.rayLookup(m.PointerPoint, out ray);
     }
 
     private void HandleSourceEvent(IWindowEvent evt)
