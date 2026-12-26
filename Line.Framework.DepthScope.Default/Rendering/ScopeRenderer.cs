@@ -72,13 +72,9 @@ public sealed class ScopeRenderer : IDisposable
     // ---- 槽位 ----
     private sealed class Slot
     {
-        public uint SceneWidth;
-        public uint SceneHeight;
         public uint StraightWidth;
         public uint StraightHeight;
-        public IRenderTarget SceneTarget; // 颜色 + 深度（渲染分辨率）
         public IRenderTarget StraightTarget; // 直通 alpha 结果（1× 像素尺寸）
-        public IResourceSet SceneSampleSet; // 还原 / 降采样 pass 采样场景纹理
         public IResourceSet StraightSampleSet; // UI quad 采样直通纹理
         public IDeviceBuffer FrameBuffer;
         public IResourceSet FrameSet;
@@ -91,6 +87,16 @@ public sealed class ScopeRenderer : IDisposable
 
     private Slot[] slots = [];
     private int writeIndex;
+
+    // ---- 共享场景目标（颜色 + 深度，渲染分辨率）----
+    // 只有 3D pass 与还原 pass 用它，提交结束就没人再读；所有槽位共用一份。
+    // 槽位只各自保留「直通 alpha 结果」（要给主 UI 采样、要跨帧存活）。
+    private IRenderTarget sceneTarget;
+    private IResourceSet sceneSampleSet;
+    private uint sceneWidth;
+    private uint sceneHeight;
+    private IGraphicsFence sceneFence; // 上一次提交的 fence：它跑完（还原 pass 读完场景目标）前不能复用场景目标
+
     private int pendingIndex = -1;
     private int presentedIndex = -1;
 
@@ -251,6 +257,15 @@ public sealed class ScopeRenderer : IDisposable
 
         var slot = slots[writeIndex];
 
+        // 共享场景目标被上一次提交占用中（还原 pass 还在读它）：
+        // 异步模式跳过本帧（继续用上一帧结果），同步模式等待。
+        if (sceneFence != null && !sceneFence.IsSignaled)
+        {
+            if (Async)
+                return false;
+            sceneFence.Wait();
+        }
+
         // 复用槽位前确认上一次使用它的提交已完成。
         // 异步模式：还没完成就跳过本帧（继续用上一帧结果），不在这里阻塞等待。
         if (slot.Fence != null)
@@ -264,6 +279,8 @@ public sealed class ScopeRenderer : IDisposable
             slot.Fence.Dispose();
             slot.Fence = null;
         }
+        // 到这里上一次提交已结束（已 signaled 或已等待），场景目标可以安全复用
+        sceneFence = null;
 
         // ---- CPU 侧合并（本地顶点 → 世界空间，材质色/不透明度烘进顶点色） ----
         // 传给对象的呈现上下文：View 的缩放 + View 实际渲染像素尺寸 + 该 View 的 UI 上下文
@@ -289,7 +306,7 @@ public sealed class ScopeRenderer : IDisposable
         using (commandList.Record())
         {
             // 1) 3D pass → 场景目标（颜色 + 深度），视口 = 渲染分辨率（可能是 2× / N×）
-            commandList.SetRenderTarget(slot.SceneTarget);
+            commandList.SetRenderTarget(sceneTarget);
             commandList.ClearColorTarget(0, new RgbaFloat(0f, 0f, 0f, 0f));
             commandList.ClearDepthTarget(1f);
 
@@ -303,7 +320,7 @@ public sealed class ScopeRenderer : IDisposable
             commandList.ClearColorTarget(0, new RgbaFloat(0f, 0f, 0f, 0f));
             commandList.SetPipeline(unpremultiplyPipeline);
             commandList.SetViewport(0f, 0f, outW, outH);
-            commandList.SetGraphicsResourceSet(0, slot.SceneSampleSet);
+            commandList.SetGraphicsResourceSet(0, sceneSampleSet);
             commandList.SetGraphicsResourceSet(1, slot.ResolveSet);
             commandList.SetVertexBuffer(0, fullscreenQuadBuffer);
             commandList.Draw(6, 1, 0, 0);
@@ -316,6 +333,7 @@ public sealed class ScopeRenderer : IDisposable
         else
             device.SubmitCommands(commandList);
         slot.Fence = fence;
+        sceneFence = fence;
 
         slot.UvMax = new Vector2(
             MathF.Min(outW / straightW, 1f),
@@ -361,11 +379,11 @@ public sealed class ScopeRenderer : IDisposable
     /// <summary>降采样 / 还原 pass 的参数：输出 uv → 场景纹理 uv 的缩放、每输出像素的步长、RGSS 开关。</summary>
     private void UpdateResolveUniform(Slot slot, Vector2 renderSize, Vector2 outSize, bool rgss)
     {
-        float uvScaleX = renderSize.X / slot.SceneWidth;
-        float uvScaleY = renderSize.Y / slot.SceneHeight;
+        float uvScaleX = renderSize.X / sceneWidth;
+        float uvScaleY = renderSize.Y / sceneHeight;
         // 一个输出像素在场景纹理 uv 里的步长（RGSS 的偏移以“输出像素”为单位）
-        float stepX = renderSize.X / outSize.X / slot.SceneWidth;
-        float stepY = renderSize.Y / outSize.Y / slot.SceneHeight;
+        float stepX = renderSize.X / outSize.X / sceneWidth;
+        float stepY = renderSize.Y / outSize.Y / sceneHeight;
 
         Span<float> data = stackalloc float[ResolveUniformBytes / 4];
         data[0] = uvScaleX;
@@ -441,8 +459,8 @@ public sealed class ScopeRenderer : IDisposable
     {
         if (
             slots.Length > 0
-            && slots[0].SceneWidth == sceneW
-            && slots[0].SceneHeight == sceneH
+            && sceneWidth == sceneW
+            && sceneHeight == sceneH
             && slots[0].StraightWidth == straightW
             && slots[0].StraightHeight == straightH
         )
@@ -450,10 +468,14 @@ public sealed class ScopeRenderer : IDisposable
 
         ReleaseSlots();
 
+        sceneWidth = sceneW;
+        sceneHeight = sceneH;
+        CreateSceneTarget(sceneW, sceneH);
+
         int count = EffectiveSlotCount;
         slots = new Slot[count];
         for (int i = 0; i < count; i++)
-            slots[i] = CreateSlot(sceneW, sceneH, straightW, straightH);
+            slots[i] = CreateSlot(straightW, straightH);
 
         EnsurePipelines(slots[0]);
 
@@ -462,7 +484,8 @@ public sealed class ScopeRenderer : IDisposable
         presentedIndex = -1;
     }
 
-    private Slot CreateSlot(uint sceneW, uint sceneH, uint straightW, uint straightH)
+    /// <summary>创建共享的场景目标（颜色 + 深度，渲染分辨率）。</summary>
+    private void CreateSceneTarget(uint sceneW, uint sceneH)
     {
         var factory = device.ResourceFactory;
 
@@ -476,7 +499,7 @@ public sealed class ScopeRenderer : IDisposable
             ? PixelFormat.D32FloatS8UInt
             : PixelFormat.D24UNormS8UInt;
 
-        var sceneTarget = factory.CreateRenderTarget(
+        sceneTarget = factory.CreateRenderTarget(
             new RenderTargetCreateInfo
             {
                 Width = sceneW,
@@ -485,6 +508,18 @@ public sealed class ScopeRenderer : IDisposable
                 DepthFormat = depthFormat,
             }
         );
+        sceneSampleSet = factory.CreateResourceSet(
+            new ResourceSetCreateInfo
+            {
+                Layout = sampleLayout,
+                Texture = sceneTarget.ColorTextures[0],
+            }
+        );
+    }
+
+    private Slot CreateSlot(uint straightW, uint straightH)
+    {
+        var factory = device.ResourceFactory;
 
         var straightTarget = factory.CreateRenderTarget(
             new RenderTargetCreateInfo
@@ -513,19 +548,9 @@ public sealed class ScopeRenderer : IDisposable
 
         return new Slot
         {
-            SceneWidth = sceneW,
-            SceneHeight = sceneH,
             StraightWidth = straightW,
             StraightHeight = straightH,
-            SceneTarget = sceneTarget,
             StraightTarget = straightTarget,
-            SceneSampleSet = factory.CreateResourceSet(
-                new ResourceSetCreateInfo
-                {
-                    Layout = sampleLayout,
-                    Texture = sceneTarget.ColorTextures[0],
-                }
-            ),
             StraightSampleSet = factory.CreateResourceSet(
                 new ResourceSetCreateInfo
                 {
@@ -714,7 +739,7 @@ public sealed class ScopeRenderer : IDisposable
                     VertexLayouts = [meshLayout],
                     Shaders = [meshVertexShader, meshFragmentShader],
                 },
-                Outputs = template.SceneTarget.OutputFormat,
+                Outputs = sceneTarget.OutputFormat,
                 BlendState = blend,
                 DepthStencilState = depth,
             };
@@ -856,6 +881,9 @@ public sealed class ScopeRenderer : IDisposable
 
     private void ReleaseSlots()
     {
+        // sceneFence 与某个 slot.Fence 是同一个对象：清掉引用，由下面统一 Wait + Dispose
+        sceneFence = null;
+
         foreach (var slot in slots)
         {
             if (slot == null)
@@ -879,12 +907,17 @@ public sealed class ScopeRenderer : IDisposable
             Release(slot.FrameBuffer);
             Release(slot.ResolveSet);
             Release(slot.ResolveBuffer);
-            Release(slot.SceneSampleSet);
             Release(slot.StraightSampleSet);
-            Release(slot.SceneTarget);
             Release(slot.StraightTarget);
             Release(slot.VertexBuffer);
         }
+
+        Release(sceneSampleSet);
+        Release(sceneTarget);
+        sceneSampleSet = null;
+        sceneTarget = null;
+        sceneWidth = 0;
+        sceneHeight = 0;
 
         slots = [];
         writeIndex = 0;
