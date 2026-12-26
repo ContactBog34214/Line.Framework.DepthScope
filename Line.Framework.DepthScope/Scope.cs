@@ -1,0 +1,62 @@
+using System.Numerics;
+
+namespace Line.Framework.DepthScope;
+
+/// <summary>
+/// 3D 空间：整棵对象树的根容器（恒等变换 = 世界原点），
+/// 同时保存渲染参数与版本号。
+/// <para>
+/// <b>Scope 只是数据</b>：不持有 GPU 资源，可以被多个 <c>ScopeView</c> 同时呈现
+/// （每个视图有自己的相机与渲染目标）。
+/// </para>
+/// </summary>
+public sealed class Scope : ScopeContainer
+{
+    private long version;
+
+    /// <summary>内容/参数版本号：任何对象改动都会让它 +1，供 ScopeView 判断是否重渲。</summary>
+    public long Version => version;
+
+    /// <summary>默认相机（ScopeView 未指定相机时使用）。</summary>
+    public ScopeCamera Camera { get; } = new();
+
+    /// <summary>
+    /// 光照方向：<b>指向光源</b>的世界空间方向（会归一化）。
+    /// 默认光从左上方打来（+Y 向下，所以光源在上方 = Y 为负）。
+    /// </summary>
+    public Vector3 LightDirection
+    {
+        get => lightDirection;
+        set
+        {
+            if (lightDirection == value)
+                return;
+            lightDirection = value;
+            version++;
+        }
+    }
+
+    private Vector3 lightDirection = new(0.3f, -0.7f, -0.5f);
+
+    /// <summary>环境光强度（0..1）：法线背向光源时保留的最小亮度。</summary>
+    public float AmbientLight
+    {
+        get => ambient;
+        set
+        {
+            float v = Math.Clamp(value, 0f, 1f);
+            if (ambient == v)
+                return;
+            ambient = v;
+            version++;
+        }
+    }
+
+    private float ambient = 0.35f;
+
+    /// <inheritdoc/>
+    public override void NotifyChanged() => version++;
+
+    /// <summary>手动让版本号 +1（例如外部驱动的数据变了）。</summary>
+    public void Invalidate() => version++;
+}

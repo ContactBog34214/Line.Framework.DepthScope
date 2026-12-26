@@ -1,0 +1,586 @@
+using System.Diagnostics;
+using Stopwatch = System.Diagnostics.Stopwatch;
+using System.Numerics;
+using System.Reflection;
+using Line.Framework;
+using Line.Framework.Default.App;
+using Line.Framework.Default.App.Modules.Graphics;
+using Line.Framework.Default.App.Modules.IO;
+using Line.Framework.Default.App.Modules.Resource;
+using Line.Framework.Default.App.Modules.UI;
+using Line.Framework.Default.IO.Input;
+using Line.Framework.Default.UIWidgets;
+using Line.Framework.DepthScope;
+using Line.Framework.Graphics;
+using Line.Framework.IO;
+using Line.Framework.IO.Events;
+using Line.Framework.Resource;
+using Line.Framework.Resource.Graphic;
+using Line.Framework.Types;
+using Line.Framework.UI;
+
+namespace Example;
+
+/// <summary>
+/// Line.Framework.DepthScope 的最小示例：
+/// 左边是一个 <see cref="ScopeView"/>（盒体 / 球体 / 透明玻璃 / OBJ 金字塔），
+/// 右边是性能图表与 FPS / UpdateMs 文字。
+/// </summary>
+public static class Program
+{
+    /// <summary>内联的 OBJ 金字塔（Y 向上，加载时会换算到本框架的 Y 向下）。</summary>
+    private const string PyramidObj = """
+        # 四棱锥：底面 y=-50，顶点 y=+50
+        v -60 -50 -60
+        v  60 -50 -60
+        v  60 -50  60
+        v -60 -50  60
+        v   0  50   0
+        g side
+        f 1 5 2
+        f 2 5 3
+        f 3 5 4
+        f 4 5 1
+        g base
+        f 1 3 4
+        f 1 2 3
+        """;
+
+    public static async Task Main(string[] args)
+    {
+        Log.EnableConsole(true);
+
+        var app = new Application { Name = "DepthScope Example", AppModules = [] };
+
+        var windowModule = new SDL3WindowModule(
+            new WindowCreateInfo
+            {
+                Title = "Line.Framework.DepthScope Example",
+                Width = 1280,
+                Height = 720,
+                Flags = WindowFlags.Resizable | WindowFlags.MouseFocus | WindowFlags.InputFocus,
+            }
+        );
+
+        // 默认走 SDL3 自带的 GPU 后端；--veldrid 切 Veldrid；
+        // --vgpu 把后端设备包进 VGraphicsDevice（可运行中切换后端，验证 VGPU 兼容性）
+        GPUModule gpuModule =
+            args.Contains("--vgpu")
+                ? new VGraphicsGPUModule { Backend = GraphicBackend.Vulkan }
+            : args.Contains("--veldrid")
+                ? new VeldridGPUModule { Backend = GraphicBackend.Vulkan }
+            : new SDL3GPUModule { Backend = GraphicBackend.Vulkan };
+        var inputModule = new InputModule { AutoMountDefaultHandlers = true };
+        var ui = new UIModule();
+        var rendererModule = new UIRendererModule { FramePerSecond = 240 };
+        var resourceModule = new ResourceModule();
+
+        app.AddModule(windowModule);
+        app.AddModule(gpuModule);
+        app.AddModule(inputModule);
+        app.AddModule(ui);
+        app.AddModule(rendererModule);
+        app.AddModule(resourceModule);
+
+        LoadFont(resourceModule.Resource);
+
+        // 测试钩子：--vgpu-switch 在启动 3 秒后把 VGPU 切到 Veldrid，验证切换后仍能正常渲染
+        if (args.Contains("--vgpu-switch") && gpuModule is VGraphicsGPUModule vgpuTest)
+        {
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(3000);
+                vgpuTest.RequestSwitchTo(false);
+            });
+        }
+
+        // UI 树、ScopeView 与它的 GPU 资源必须在渲染线程（设备线程）上创建。
+        gpuModule.OnGpuThread(
+            () => BuildUI(gpuModule, inputModule, ui, rendererModule, resourceModule.Resource),
+            "build UI"
+        );
+
+        bool quit = false;
+        windowModule.Window.CloseRequested += () => quit = true;
+
+        while (!quit && (windowModule.Window?.Exists ?? false))
+            await Task.Delay(10);
+
+        app.Dispose();
+    }
+
+    /// <summary>从内嵌资源加载一个等宽字体（Cascadia Mono，OFL 许可）。</summary>
+    private static void LoadFont(ResourceManager res)
+    {
+        var assembly = Assembly.GetExecutingAssembly();
+        using var stream = assembly.GetManifestResourceStream("Example.assets.CascadiaMono.ttf");
+        if (stream == null)
+        {
+            Log.Warning("[Example] Embedded font 'CascadiaMono.ttf' not found.");
+            return;
+        }
+
+        res.Create("Font", "mono", stream).GetAwaiter().GetResult();
+        res.GetResource<Font>("mono").GetAwaiter().GetResult();
+        res.AddAlias("Cascadia Mono", "mono");
+    }
+
+    private static void BuildUI(
+        GPUModule gpuModule,
+        InputModule inputModule,
+        UIModule ui,
+        UIRendererModule rendererModule,
+        ResourceManager res
+    )
+    {
+        var root = ui.Root;
+
+        // ---- 背景（实底，ScopeView 本身是透明底，直接叠在上面） ----
+        root.AddChild(
+            new UIBox
+            {
+                Name = "Background",
+                color = new RgbaFloat(0.07f, 0.07f, 0.10f, 1f),
+                Position = new Coord2(Vector2.Zero, Vector2.Zero),
+                Size = new Coord2(Vector2.Zero, Vector2.One),
+                TouchMode = TouchMode.None,
+            }
+        );
+
+        // ---- 3D 场景：1 坐标单位 = 1 UI offset ----
+        var scope = new Scope();
+        scope.Camera.Position = new Vector3(0f, 0f, -520f);
+        scope.Camera.FieldOfView = 55f;
+
+        var boxModel = new ScopeBox
+        {
+            Name = "Box",
+            Size = new Vector3(140f, 140f, 140f),
+            Material = new ScopeMaterial { Color = new RgbaFloat(0.45f, 0.55f, 1f, 1f) },
+        };
+        scope.AddChild(boxModel);
+
+        // ---- 贴图：解码内嵌的 PNG 并只绑到盒子的 -Z 面（index 5，默认相机看到的那面）----
+        using (var logoStream = Assembly
+            .GetExecutingAssembly()
+            .GetManifestResourceStream("Example.assets.-L-F.png"))
+        {
+            if (logoStream != null)
+            {
+                var logoTex = TextureDecoder.DecodeToTexture(gpuModule.Device, logoStream);
+                boxModel.SetFaceMaterial(5, new ScopeMaterial { Texture = logoTex });
+            }
+            else
+            {
+                Log.Warning("[Example] Embedded texture '-L-F.png' not found.");
+            }
+        }
+
+        var ball = new ScopeBall
+        {
+            Name = "Ball",
+            Radius = 70f,
+            Material = new ScopeMaterial { Color = new RgbaFloat(1f, 0.55f, 0.35f, 1f) },
+        };
+        ball.Position = new Vector3(-210f, 20f, -40f);
+        scope.AddChild(ball);
+
+        // 透明对象：不写深度、按到相机的距离排序（垫在背景下可以看出透明叠色）
+        var glass = new ScopeBox
+        {
+            Name = "Glass",
+            Size = new Vector3(90f, 90f, 90f),
+            Material = new ScopeMaterial
+            {
+                Color = new RgbaFloat(0.4f, 0.9f, 0.8f, 0.35f),
+                Transparent = true,
+            },
+        };
+        glass.Position = new Vector3(210f, -30f, 30f);
+        scope.AddChild(glass);
+
+        // OBJ 模型（按 g 分组切成子网格，可以按分组名单独指定材质）
+        var pyramid = ScopeOBJ.Parse(PyramidObj);
+        pyramid.Name = "Pyramid";
+        pyramid.Position = new Vector3(0f, 150f, 40f);
+        pyramid.Material = new ScopeMaterial { Color = new RgbaFloat(0.6f, 0.9f, 0.5f, 1f) };
+        pyramid.SetMaterial("base", new ScopeMaterial { Color = new RgbaFloat(0.35f, 0.5f, 0.3f, 1f) });
+        scope.AddChild(pyramid);
+
+        // 地面网格：XZ 平面上的等距线，放到物体下方（世界 +Y 向下）
+        var grid = new ScopeGrid
+        {
+            Name = "Grid",
+            CellSize = 80f,
+            HalfCells = 12,
+            LineWidth = 1.5f,
+            Position = new Vector3(0f, 230f, 0f),
+        };
+        scope.AddChild(grid);
+
+        // ---- 3D 视口（铺满全屏，后加的 FPS 文字与图表叠在它上面） ----
+        // TouchMode.All：点它才能拿到焦点（焦点是「锁光标操作视角」的前提）。
+        var view = new ScopeView(gpuModule.Device, rendererModule.ResourceLayout, scope)
+        {
+            Name = "ScopeView",
+            Position = new Coord2(Vector2.Zero, Vector2.Zero),
+            Size = new Coord2(Vector2.Zero, Vector2.One),
+            TouchMode = TouchMode.All,
+            ResolutionScale = 2f, // 超采样倍率（正数）
+            RGSS = true, // 旋转网格 4 点降采样（按钮切换）
+        };
+        root.AddChild(view);
+
+        // 视口自己的鼠标处理器：LockCursor 需要控件在焦点链上才生效，由它把请求
+        // 转发给根链宿主（窗口的相对鼠标模式）。
+        var viewInput = view.Input.GetOrCreateUIManager();
+        var viewMouse = new UIMouseHandler(viewInput);
+        viewInput.Manager.RegisterHandler(viewMouse);
+
+        // ---- 左上角朝向指示：三个坐标轴（X 红 / Y 绿 / Z 蓝） ----
+        // 用一个小 ScopeView 画另一个 Scope：相机位置固定、旋转跟随主相机，
+        // 所以看到的就是主视角下世界的朝向。
+        var gizmoScope = new Scope { AmbientLight = 0.85f };
+        gizmoScope.AddChild(
+            new ScopeBox
+            {
+                Name = "AxisX",
+                Size = new Vector3(1f, 0.12f, 0.12f),
+                Position = new Vector3(0.5f, 0f, 0f),
+                Material = new ScopeMaterial { Color = new RgbaFloat(1f, 0.3f, 0.3f, 1f) },
+            }
+        );
+        gizmoScope.AddChild(
+            new ScopeBox
+            {
+                Name = "AxisY",
+                Size = new Vector3(0.12f, 1f, 0.12f),
+                Position = new Vector3(0f, 0.5f, 0f),
+                Material = new ScopeMaterial { Color = new RgbaFloat(0.35f, 1f, 0.4f, 1f) },
+            }
+        );
+        gizmoScope.AddChild(
+            new ScopeBox
+            {
+                Name = "AxisZ",
+                Size = new Vector3(0.12f, 0.12f, 1f),
+                Position = new Vector3(0f, 0f, 0.5f),
+                Material = new ScopeMaterial { Color = new RgbaFloat(0.4f, 0.6f, 1f, 1f) },
+            }
+        );
+        gizmoScope.AddChild(
+            new ScopeBall
+            {
+                Name = "Origin",
+                Radius = 0.09f,
+                Material = new ScopeMaterial { Color = new RgbaFloat(0.9f, 0.9f, 0.9f, 1f) },
+            }
+        );
+        const float GizmoDistance = 2.2f;
+        var gizmoCamera = gizmoScope.Camera;
+        gizmoCamera.Position = -gizmoCamera.Forward * GizmoDistance;
+        gizmoCamera.FieldOfView = 55f;
+        gizmoCamera.Near = 0.1f;
+        gizmoCamera.Far = 20f;
+
+        var gizmoView = new ScopeView(gpuModule.Device, rendererModule.ResourceLayout, gizmoScope)
+        {
+            Name = "AxisGizmo",
+            Position = new Coord2(new Vector2(16f, 16f), Vector2.Zero),
+            Size = new Coord2(new Vector2(110f, 110f), Vector2.Zero),
+            TouchMode = TouchMode.None,
+        };
+        root.AddChild(gizmoView);
+
+        // ---- 性能图表 + FPS / UpdateMs 文字 ----
+        var mono = new List<string> { "Cascadia Mono" };
+
+        var perfText = new UIText(res)
+        {
+            Name = "PerfText",
+            FontId = mono,
+            FontSize = 30,
+            color = new RgbaFloat(0.85f, 0.9f, 1f, 1f),
+            XAlignment = Alignment.Left,
+            YAlignment = Alignment.Left,
+            Text = "-- FPS\n-- ms",
+            Position = new Coord2(new Vector2(140f, 20f), Vector2.Zero),
+            Size = new Coord2(new Vector2(360f, 90f), Vector2.Zero),
+            TouchMode = TouchMode.None,
+        };
+        root.AddChild(perfText);
+
+        // 输入 ResolutionScale 的输入框：失焦（Esc / 点到别处）时解析文本并应用
+        var scaleInput = new ScaleInput(res, value =>
+        {
+            if (value > 0f)
+                view.ResolutionScale = value;
+        })
+        {
+            Name = "ResolutionScaleInput",
+            FontId = mono,
+            FontSize = 22,
+            Text = "2",
+            Hint = "ResolutionScale (正数 = 渲染倍率)",
+            BackgroundColor = new RgbaFloat(0.12f, 0.13f, 0.18f, 1f),
+            Position = new Coord2(new Vector2(140f, 118f), Vector2.Zero),
+            Size = new Coord2(new Vector2(320f, 44f), Vector2.Zero),
+        };
+        root.AddChild(scaleInput);
+
+        // RGSS 开关按钮（文字用单独的 UIText 叠在按钮上）
+        var rgssOnColor = new RgbaFloat(0.2f, 0.45f, 0.3f, 1f);
+        var rgssOffColor = new RgbaFloat(0.22f, 0.25f, 0.36f, 1f);
+        var rgssButton = new UIButton
+        {
+            Name = "RGSSButton",
+            color = view.RGSS ? rgssOnColor : rgssOffColor,
+            Position = new Coord2(new Vector2(470f, 118f), Vector2.Zero),
+            Size = new Coord2(new Vector2(130f, 44f), Vector2.Zero),
+        };
+        var rgssLabel = new UIText(res)
+        {
+            Name = "RGSSButtonLabel",
+            FontId = mono,
+            FontSize = 22,
+            color = new RgbaFloat(0.9f, 0.95f, 1f, 1f),
+            XAlignment = Alignment.Center,
+            YAlignment = Alignment.Center,
+            Text = view.RGSS ? "RGSS: ON" : "RGSS: OFF",
+            Position = new Coord2(new Vector2(470f, 118f), Vector2.Zero),
+            Size = new Coord2(new Vector2(130f, 44f), Vector2.Zero),
+            TouchMode = TouchMode.None,
+        };
+        rgssButton.WhenClick += (_, _) =>
+        {
+            view.RGSS = !view.RGSS;
+            rgssButton.color = view.RGSS ? rgssOnColor : rgssOffColor;
+            rgssLabel.Text = view.RGSS ? "RGSS: ON" : "RGSS: OFF";
+        };
+        root.AddChild(rgssButton);
+        root.AddChild(rgssLabel);
+
+        var chart = new PerformanceChart(
+            res,
+            gpuModule.Device,
+            rendererModule.ResourceLayout,
+            rendererModule.DefaultResourceSet
+        )
+        {
+            Name = "FrameTimeChart",
+            Num = 256,
+            BufferSize = 1024,
+            MarkFontId = mono,
+            MarkPrefix = d => $"{d}ms",
+            Multiple = 5,
+            Position = new Coord2(Vector2.Zero, new Vector2(1f, 0f)),
+            Origin = new Vector2(1f, 0f),
+            Size = new Coord2(Vector2.Zero, new Vector2(0.34f, 0.45f)),
+            TouchMode = TouchMode.None,
+        };
+        root.AddChild(chart);
+
+        // ---- 坐标轴标签（X / Y / Z）：按 gizmo 相机的投影把文字摆到轴尖附近 ----
+        const float GizmoSize = 110f;
+        var gizmoOrigin = new Vector2(16f, 16f);
+
+        UIText MakeAxisLabel(string name, string text, RgbaFloat color)
+        {
+            var label = new UIText(res)
+            {
+                Name = name,
+                FontId = mono,
+                FontSize = 20,
+                color = color,
+                XAlignment = Alignment.Left,
+                YAlignment = Alignment.Left,
+                Text = text,
+                Position = new Coord2(gizmoOrigin, Vector2.Zero),
+                Size = new Coord2(new Vector2(24f, 24f), Vector2.Zero),
+                TouchMode = TouchMode.None,
+            };
+            root.AddChild(label);
+            return label;
+        }
+
+        (UIText Label, Vector3 Tip)[] axisLabels =
+        [
+            (MakeAxisLabel("AxisLabelX", "X", new RgbaFloat(1f, 0.4f, 0.4f, 1f)), new Vector3(1.3f, 0f, 0f)),
+            (MakeAxisLabel("AxisLabelY", "Y", new RgbaFloat(0.45f, 1f, 0.5f, 1f)), new Vector3(0f, 1.3f, 0f)),
+            (MakeAxisLabel("AxisLabelZ", "Z", new RgbaFloat(0.5f, 0.7f, 1f, 1f)), new Vector3(0f, 0f, 1.3f)),
+        ];
+
+        // ---- 自由相机输入：WASD 前后左右、Space 上升、Shift 下降、鼠标锁相对模式控制视角 ----
+        // 视角只在视口拿到焦点时跟鼠标：点击 3D 视口 → 焦点落到 ScopeView →
+        // viewMouse.LockCursor = true → 窗口进入相对鼠标模式（光标被锁）；按 Esc（或 Tab）
+        // 清掉焦点 → 自动解锁光标。未锁定时鼠标照常当指针用。
+        // 键盘移动（WASD / Space / Shift）只在视口聚焦时处理。
+        var input = inputModule.Legacy;
+        var pressed = new HashSet<KeyCode>();
+        var keyLock = new object();
+        bool releaseRequested = false;
+        input.KeyDown += key =>
+        {
+            lock (keyLock)
+                pressed.Add(key);
+            if (key == KeyCode.Tab || key == KeyCode.Escape)
+                releaseRequested = true;
+        };
+        input.KeyUp += key =>
+        {
+            lock (keyLock)
+                pressed.Remove(key);
+        };
+
+        bool IsPressed(KeyCode key)
+        {
+            lock (keyLock)
+                return pressed.Contains(key);
+        }
+
+        static bool IsFocused(UIContainer focusRoot, UIWidget widget)
+        {
+            foreach (var focused in focusRoot.Focus)
+            {
+                for (UIWidget w = focused; w != null; w = w.ParentContainer)
+                    if (ReferenceEquals(w, widget))
+                        return true;
+            }
+            return false;
+        }
+
+        // 视角用原始事件里的鼠标位移增量：相对模式下事件坐标不可用，Delta 才可靠。
+        Vector2 mouseDeltaAccum = Vector2.Zero;
+        var mouseDeltaLock = new object();
+        input.RawEvent += evt =>
+        {
+            if (evt is MouseMotionEvent motion)
+            {
+                lock (mouseDeltaLock)
+                    mouseDeltaAccum += motion.Delta;
+            }
+        };
+
+        const float MoveSpeed = 420f; // Scope 单位/秒（= UI offset/秒）
+        const float LookSensitivity = 0.12f; // 度/像素
+
+        var camera = scope.Camera;
+
+        // ---- 动画 + 帧统计（ui.OnRender 在每帧合成前触发的渲染线程回调） ----
+        var clock = Stopwatch.StartNew();
+        int frames = 0;
+        double lastReport = 0;
+        double updateMs = 0;
+
+        ui.OnRender += dt =>
+        {
+            long t0 = Stopwatch.GetTimestamp();
+
+            // -- 光标锁定：视口在焦点链上就锁光标，否则释放 --
+            if (releaseRequested)
+            {
+                releaseRequested = false;
+                // 视口铺满全屏，点哪儿都会落在它身上，所以 Tab 直接清空位置焦点
+                // → 下一行判定为未聚焦 → 解锁光标
+                ui.Root.ClearFocusPosition();
+            }
+
+            bool viewFocused = IsFocused(ui.Root, view);
+            if (viewMouse.LockCursor != viewFocused)
+                viewMouse.LockCursor = viewFocused;
+
+            Vector2 mouseDelta;
+            lock (mouseDeltaLock)
+            {
+                mouseDelta = mouseDeltaAccum;
+                mouseDeltaAccum = Vector2.Zero;
+            }
+
+            // -- 鼠标视角（只在锁定光标时） --
+            if (viewMouse.LockCursor)
+            {
+                // 抓取/释放鼠标的那一刻系统可能补发一次巨大的位移（指针被挪到窗口中心），
+                // 单帧超过这个阈值就当作伪影丢掉，否则视角会突然甩飞。
+                if (mouseDelta.LengthSquared() > 250f * 250f)
+                    mouseDelta = Vector2.Zero;
+
+                Vector3 rot = camera.Rotation;
+                float yaw = rot.Y + mouseDelta.X * LookSensitivity;
+                float pitch = Math.Clamp(rot.X - mouseDelta.Y * LookSensitivity, -89f, 89f);
+                camera.Rotation = new Vector3(pitch, yaw, 0f);
+            }
+
+            // -- WASD 只改水平面（Y 强制为 0）；上下只由 Space / Shift 控制 --
+            // 只有视口在焦点链上时才处理这些按键（输入框聚焦时不抢键）。
+            if (viewFocused)
+            {
+                float dtSec = Math.Clamp((float)(dt / 1000.0), 0f, 0.1f);
+                float yawRad = camera.Rotation.Y * (MathF.PI / 180f);
+                // 相机 yaw=0 时朝 +Z（屏幕里），+X 朝右
+                Vector3 forward = new(MathF.Sin(yawRad), 0f, MathF.Cos(yawRad));
+                Vector3 right = new(MathF.Cos(yawRad), 0f, -MathF.Sin(yawRad));
+
+                Vector3 horizontal = Vector3.Zero;
+                if (IsPressed(KeyCode.W))
+                    horizontal += forward;
+                if (IsPressed(KeyCode.S))
+                    horizontal -= forward;
+                if (IsPressed(KeyCode.D))
+                    horizontal += right;
+                if (IsPressed(KeyCode.A))
+                    horizontal -= right;
+                horizontal.Y = 0f;
+
+                Vector3 vertical = Vector3.Zero;
+                if (IsPressed(KeyCode.Space))
+                    vertical -= Vector3.UnitY; // 上升（世界 +Y 向下）
+                if (IsPressed(KeyCode.LShift) || IsPressed(KeyCode.RShift))
+                    vertical += Vector3.UnitY;
+
+                Vector3 move = horizontal + vertical;
+                if (move.LengthSquared() > 1e-6f && dtSec > 0f)
+                    camera.Position += Vector3.Normalize(move) * MoveSpeed * dtSec;
+            }
+
+            // 朝向指示器的相机：旋转跟随主相机，位置放在「主轴原点正前方 D 处」——
+            // 只转旋转的话原点会偏离画面中心（相机绕自己转，绕的不是指示器的原点）。
+            gizmoCamera.Rotation = camera.Rotation;
+            gizmoCamera.Position = -camera.Forward * GizmoDistance;
+
+            // 轴标签：把轴尖投影到 gizmo 视口里，再换算成根容器坐标摆过去
+            foreach (var (label, tip) in axisLabels)
+            {
+                if (!gizmoCamera.TryProject(new Vector2(GizmoSize, GizmoSize), tip, out Vector2 p))
+                    continue;
+                // 轴几乎指到相机上时投影点会跑出小视口，夹回框内，标签不跑远
+                p = Vector2.Clamp(p, Vector2.Zero, new Vector2(GizmoSize, GizmoSize));
+                Vector2 pos = gizmoOrigin + p - new Vector2(8f, 10f);
+                if (label.Position.Value.Offset != pos)
+                    label.Position = new Coord2(pos, Vector2.Zero);
+            }
+
+            float t = (float)clock.Elapsed.TotalSeconds;
+            boxModel.Rotation = new Vector3(t * 25f, t * 40f, 0f);
+            ball.Position = new Vector3(-210f, 20f + MathF.Sin(t * 1.5f) * 35f, -40f);
+            glass.Rotation = new Vector3(0f, t * 60f, 0f);
+            pyramid.Rotation = new Vector3(0f, t * 30f + 45f, 0f);
+
+            double spent = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            updateMs = updateMs <= 0 ? spent : updateMs * 0.9 + spent * 0.1;
+
+            chart.Update(dt);
+
+            frames++;
+            double now = clock.Elapsed.TotalSeconds;
+            if (now - lastReport >= 0.25)
+            {
+                double fps = frames / (now - lastReport);
+                frames = 0;
+                lastReport = now;
+                string text = $"{fps:0} FPS\n{updateMs:0.000} ms";
+                if (!string.Equals(perfText.Text.Value, text, StringComparison.Ordinal))
+                    perfText.Text = text;
+            }
+        };
+    }
+}
