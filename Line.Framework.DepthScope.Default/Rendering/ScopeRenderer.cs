@@ -3,8 +3,11 @@ using System.Runtime.InteropServices;
 using System.Text;
 using Line.Framework.Graphics;
 using Line.Framework.Types;
+using Line.Framework.DepthScope.Scene;
+using Line.Framework.DepthScope.Materials;
+using Line.Framework.DepthScope.Graphics;
 
-namespace Line.Framework.DepthScope.Default;
+namespace Line.Framework.DepthScope.Rendering;
 
 /// <summary>
 /// 把一棵 <see cref="Scope"/> 画成一张纹理（供 <see cref="ScopeView"/> 贴回 UI）。

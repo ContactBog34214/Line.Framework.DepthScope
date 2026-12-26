@@ -1,7 +1,7 @@
 using Line.Framework.Graphics;
 using Line.Framework.Types;
 
-namespace Line.Framework.DepthScope;
+namespace Line.Framework.DepthScope.Materials;
 
 /// <summary>
 /// 3D 材质：颜色 + 可选贴图 + 透明分类。

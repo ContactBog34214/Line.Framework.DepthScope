@@ -2,8 +2,10 @@ using System.Numerics;
 using Line.Framework.Graphics;
 using Line.Framework.Types;
 using Line.Framework.UI;
+using Line.Framework.DepthScope.Scene;
+using Line.Framework.DepthScope.Rendering;
 
-namespace Line.Framework.DepthScope.Default;
+namespace Line.Framework.DepthScope.UIWidgets;
 
 /// <summary>
 /// 3D 视口控件：把一个 <see cref="Scope"/> 从相机看的样子渲染到离屏纹理，

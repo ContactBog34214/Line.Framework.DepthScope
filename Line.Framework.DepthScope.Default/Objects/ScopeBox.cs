@@ -1,5 +1,8 @@
 using System.Numerics;
 using Line.Framework.Types;
+using Line.Framework.DepthScope.Scene;
+using Line.Framework.DepthScope.Materials;
+using Line.Framework.DepthScope.Graphics;
 
 namespace Line.Framework.DepthScope.Objects;
 

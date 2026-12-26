@@ -1,7 +1,9 @@
 using System.Numerics;
 using Line.Framework.Types;
+using Line.Framework.DepthScope.Graphics;
+using Line.Framework.DepthScope.Materials;
 
-namespace Line.Framework.DepthScope;
+namespace Line.Framework.DepthScope.Scene;
 
 /// <summary>
 /// 3D 版「控件」：只产出<b>本地空间</b>的顶点（位置 / 法线 / 顶点色 / UV），

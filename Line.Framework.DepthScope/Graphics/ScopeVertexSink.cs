@@ -1,4 +1,4 @@
-namespace Line.Framework.DepthScope;
+namespace Line.Framework.DepthScope.Graphics;
 
 /// <summary>
 /// 基于 <see cref="List{T}"/> 的顶点写入器：对象内容缓存与临时构建都用它。
