@@ -38,6 +38,6 @@
     <ProjectReference Include="../Line.Framework.DepthScope/Line.Framework.DepthScope.csproj" />
   </ItemGroup>
   <ItemGroup>
-    <None Include="../../readme.md" Pack="true" PackagePath="\" Link="readme.md" />
+    <None Include="../readme.md" Pack="true" PackagePath="\" Link="readme.md" />
   </ItemGroup>
 </Project>
