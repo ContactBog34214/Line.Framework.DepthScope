@@ -11,6 +11,7 @@ using Line.Framework.Default.App.Modules.UI;
 using Line.Framework.Default.IO.Input;
 using Line.Framework.Default.UIWidgets;
 using Line.Framework.DepthScope.Graphics;
+using Line.Framework.DepthScope.Input;
 using Line.Framework.DepthScope.Materials;
 using Line.Framework.DepthScope.Objects;
 using Line.Framework.DepthScope.Rendering;
@@ -114,20 +115,27 @@ public static class Program
         app.Dispose();
     }
 
-    /// <summary>从内嵌资源加载一个等宽字体（Cascadia Mono，OFL 许可）。</summary>
+    /// <summary>从内嵌资源加载字体：等宽字体 Cascadia Mono + 中文字体 Noto Sans SC（OFL 许可）。</summary>
     private static void LoadFont(ResourceManager res)
     {
         var assembly = Assembly.GetExecutingAssembly();
-        using var stream = assembly.GetManifestResourceStream("Example.assets.CascadiaMono.ttf");
-        if (stream == null)
+
+        void Load(string resource, string id, string alias)
         {
-            Log.Warning("[Example] Embedded font 'CascadiaMono.ttf' not found.");
-            return;
+            using var stream = assembly.GetManifestResourceStream(resource);
+            if (stream == null)
+            {
+                Log.Warning($"[Example] Embedded font '{resource}' not found.");
+                return;
+            }
+
+            res.Create("Font", id, stream).GetAwaiter().GetResult();
+            res.GetResource<Font>(id).GetAwaiter().GetResult();
+            res.AddAlias(alias, id);
         }
 
-        res.Create("Font", "mono", stream).GetAwaiter().GetResult();
-        res.GetResource<Font>("mono").GetAwaiter().GetResult();
-        res.AddAlias("Cascadia Mono", "mono");
+        Load("Example.assets.CascadiaMono.ttf", "mono", "Cascadia Mono");
+        Load("Example.assets.NotoSansSC.ttf", "cjk", "Noto Sans SC");
     }
 
     private static void BuildUI(
@@ -154,16 +162,41 @@ public static class Program
 
         // ---- 3D 场景：1 坐标单位 = 1 UI offset ----
         var scope = new Scope();
-        scope.Camera.Position = new Vector3(0f, 0f, -520f);
+        scope.Camera.Position = new Vector3d(0f, 0f, -520f);
         scope.Camera.FieldOfView = 55f;
 
+        var boxMat = new ScopeMaterial { Color = new RgbaFloat(0.45f, 0.55f, 1f, 1f) };
         var boxModel = new ScopeBox
         {
             Name = "Box",
             Size = new Vector3(140f, 140f, 140f),
-            Material = new ScopeMaterial { Color = new RgbaFloat(0.45f, 0.55f, 1f, 1f) },
+            Material = boxMat,
         };
         scope.AddChild(boxModel);
+
+        // 3D 拾取演示：点中盒子 → 材质在蓝 / 品红之间切换
+        var boxHandler = new ScopeMouseHandler(boxModel.Input);
+        boxHandler.HitDown += (_, _, _) =>
+        {
+            boxMat.Color =
+                boxMat.Color.Value.B > 0.9f
+                    ? new RgbaFloat(0.9f, 0.3f, 0.8f, 1f)
+                    : new RgbaFloat(0.45f, 0.55f, 1f, 1f);
+        };
+        boxModel.Input.Manager.RegisterHandler(boxHandler);
+
+        // 键盘输入：只有盒子在 Scope 焦点链上（点中它之后）才收键 —— 按 R 换色
+        var boxKeys = new ScopeKeyboardHandler(boxModel.Input);
+        boxKeys.KeyDown += key =>
+        {
+            if (key != KeyCode.R)
+                return;
+            boxMat.Color =
+                boxMat.Color.Value.B > 0.9f
+                    ? new RgbaFloat(0.9f, 0.3f, 0.8f, 1f)
+                    : new RgbaFloat(0.45f, 0.55f, 1f, 1f);
+        };
+        boxModel.Input.Manager.RegisterHandler(boxKeys);
 
         // ---- 贴图：解码内嵌的 PNG 并只绑到盒子的 -Z 面（index 5，默认相机看到的那面）----
         using (var logoStream = Assembly
@@ -187,7 +220,7 @@ public static class Program
             Radius = 70f,
             Material = new ScopeMaterial { Color = new RgbaFloat(1f, 0.55f, 0.35f, 1f) },
         };
-        ball.Position = new Vector3(-210f, 20f, -40f);
+        ball.Position = new Vector3d(-210f, 20f, -40f);
         scope.AddChild(ball);
 
         // 透明对象：不写深度、按到相机的距离排序（垫在背景下可以看出透明叠色）
@@ -201,13 +234,13 @@ public static class Program
                 Transparent = true,
             },
         };
-        glass.Position = new Vector3(210f, -30f, 30f);
+        glass.Position = new Vector3d(210f, -30f, 30f);
         scope.AddChild(glass);
 
         // OBJ 模型（按 g 分组切成子网格，可以按分组名单独指定材质）
         var pyramid = ScopeOBJ.Parse(PyramidObj);
         pyramid.Name = "Pyramid";
-        pyramid.Position = new Vector3(0f, 150f, 40f);
+        pyramid.Position = new Vector3d(0f, 150f, 40f);
         pyramid.Material = new ScopeMaterial { Color = new RgbaFloat(0.6f, 0.9f, 0.5f, 1f) };
         pyramid.SetMaterial("base", new ScopeMaterial { Color = new RgbaFloat(0.35f, 0.5f, 0.3f, 1f) });
         scope.AddChild(pyramid);
@@ -218,7 +251,7 @@ public static class Program
         var cluster = new ScopeContainer
         {
             Name = "Cluster",
-            Position = new Vector3(-150f, 105f, 125f),
+            Position = new Vector3d(-150f, 105f, 125f),
             Material = new ScopeMaterial { Color = new RgbaFloat(0.35f, 0.85f, 0.95f, 1f) },
             Children =
             [
@@ -226,27 +259,27 @@ public static class Program
                 {
                     Name = "ClusterBoxA",
                     Size = new Vector3(46f, 46f, 46f),
-                    Position = new Vector3(-45f, 0f, 0f),
+                    Position = new Vector3d(-45f, 0f, 0f),
                 },
                 new ScopeBox
                 {
                     Name = "ClusterBoxB",
                     Size = new Vector3(30f, 30f, 30f),
-                    Position = new Vector3(45f, -10f, 20f),
+                    Position = new Vector3d(45f, -10f, 20f),
                     Material = new ScopeMaterial { Color = new RgbaFloat(1f, 0.8f, 0.3f, 1f) },
                 },
                 new ScopeBall
                 {
                     Name = "ClusterBall",
                     Radius = 22f,
-                    Position = new Vector3(0f, -46f, 0f),
+                    Position = new Vector3d(0f, -46f, 0f),
                 },
                 new ScopeBox
                 {
                     Name = "ClusterBoxC",
                     Size = new Vector3(24f, 24f, 24f),
-                    Position = new Vector3(0f, 40f, 30f),
-                    Scale = new Vector3(1.6f, 1f, 1f), // 只拉伸自己
+                    Position = new Vector3d(0f, 40f, 30f),
+                    Scale = new Vector3d(1.6f, 1f, 1f), // 只拉伸自己
                 },
             ],
         };
@@ -259,7 +292,7 @@ public static class Program
             CellSize = 80f,
             HalfCells = 12,
             LineWidth = 1.5f,
-            Position = new Vector3(0f, 230f, 0f),
+            Position = new Vector3d(0f, 230f, 0f),
         };
         scope.AddChild(grid);
 
@@ -276,6 +309,14 @@ public static class Program
         };
         root.AddChild(view);
 
+        // 3D 输入：把输入源接到这个 View 所属 Scope 的根输入管理器上
+        // （事件坐标按 UI 缩放换算到 UI 空间；拾取时再经 View 的逆矩阵 + 相机反投影成射线）
+        view.ConnectScopeInput(
+            inputModule.Input,
+            ui.Scale,
+            () => inputModule.Legacy.CursorPosition
+        );
+
         // 视口自己的鼠标处理器：LockCursor 需要控件在焦点链上才生效，由它把请求
         // 转发给根链宿主（窗口的相对鼠标模式）。
         var viewInput = view.Input.GetOrCreateUIManager();
@@ -291,7 +332,7 @@ public static class Program
             {
                 Name = "AxisX",
                 Size = new Vector3(1f, 0.12f, 0.12f),
-                Position = new Vector3(0.5f, 0f, 0f),
+                Position = new Vector3d(0.5f, 0f, 0f),
                 Material = new ScopeMaterial { Color = new RgbaFloat(1f, 0.3f, 0.3f, 1f) },
             }
         );
@@ -300,7 +341,7 @@ public static class Program
             {
                 Name = "AxisY",
                 Size = new Vector3(0.12f, 1f, 0.12f),
-                Position = new Vector3(0f, 0.5f, 0f),
+                Position = new Vector3d(0f, 0.5f, 0f),
                 Material = new ScopeMaterial { Color = new RgbaFloat(0.35f, 1f, 0.4f, 1f) },
             }
         );
@@ -309,7 +350,7 @@ public static class Program
             {
                 Name = "AxisZ",
                 Size = new Vector3(0.12f, 0.12f, 1f),
-                Position = new Vector3(0f, 0f, 0.5f),
+                Position = new Vector3d(0f, 0f, 0.5f),
                 Material = new ScopeMaterial { Color = new RgbaFloat(0.4f, 0.6f, 1f, 1f) },
             }
         );
@@ -424,6 +465,140 @@ public static class Program
             TouchMode = TouchMode.None,
         };
         root.AddChild(chart);
+
+        // 屏内文字用「等宽 + 中文」字体链（UIText 按字形回退到 Noto Sans SC，中文才显示得出来）
+        var screenFonts = new List<string> { "Cascadia Mono", "Noto Sans SC" };
+
+        // ---- 3D 里的 2D UI 屏：ScopeScreen（UI 子树 → 离屏纹理 → 无光照 quad） ----
+        // 屏里放一套小 UI 示例：标题、实时 FPS 文本、输入框、按钮、装饰条（设计尺寸 240×150）
+        var screen = new ScopeScreen(gpuModule.Device, rendererModule, new Vector2(240f, 150f))
+        {
+            Name = "Screen",
+            Position = new Vector3d(0f, -195f, 40f),
+        };
+        screen.Root.AddChild(
+            new UIBox
+            {
+                Name = "ScreenBg",
+                color = new RgbaFloat(0.10f, 0.14f, 0.24f, 1f),
+                Position = new Coord2(Vector2.Zero, Vector2.Zero),
+                Size = new Coord2(Vector2.Zero, Vector2.One),
+                TouchMode = TouchMode.None,
+            }
+        );
+        screen.Root.AddChild(
+            new UIText(res)
+            {
+                Name = "ScreenTitle",
+                FontId = screenFonts,
+                FontSize = 22,
+                color = new RgbaFloat(0.95f, 0.85f, 0.55f, 1f),
+                XAlignment = Alignment.Left,
+                YAlignment = Alignment.Center,
+                Text = "Scope UI",
+                Position = new Coord2(new Vector2(10f, 6f), Vector2.Zero),
+                Size = new Coord2(new Vector2(220f, 26f), Vector2.Zero),
+                TouchMode = TouchMode.None,
+            }
+        );
+
+        var screenText = new UIText(res)
+        {
+            Name = "ScreenText",
+            FontId = screenFonts,
+            FontSize = 20,
+            color = new RgbaFloat(0.75f, 0.9f, 1f, 1f),
+            XAlignment = Alignment.Left,
+            YAlignment = Alignment.Center,
+            Text = "-- FPS",
+            Position = new Coord2(new Vector2(10f, 34f), Vector2.Zero),
+            Size = new Coord2(new Vector2(220f, 24f), Vector2.Zero),
+            TouchMode = TouchMode.None,
+        };
+        screen.Root.AddChild(screenText);
+
+        // 输入框：点它可以把内部 UI 的焦点给到它；Screen 聚焦时键盘/文本会转发进来
+        var screenInput = new UIInput(res)
+        {
+                Name = "ScreenInput",
+                FontId = screenFonts,
+                FontSize = 18,
+                Text = "hello from 3D screen",
+                Hint = "type here...",
+                BackgroundColor = new RgbaFloat(0.16f, 0.2f, 0.32f, 1f),
+                Position = new Coord2(new Vector2(10f, 62f), Vector2.Zero),
+                Size = new Coord2(new Vector2(220f, 30f), Vector2.Zero),
+            };
+        screen.Root.AddChild(screenInput);
+
+        // 屏内按钮：点击计数 +1（走 Scope → Screen 的输入转发）
+        int screenClicks = 0;
+        var screenButton = new UIButton
+        {
+            Name = "ScreenButton",
+            color = new RgbaFloat(0.25f, 0.4f, 0.7f, 1f),
+            Position = new Coord2(new Vector2(152f, 102f), Vector2.Zero),
+            Size = new Coord2(new Vector2(78f, 34f), Vector2.Zero),
+        };
+        screenButton.WhenClick += (_, _) =>
+        {
+            screenClicks++;
+            Log.Info($"[Example] Screen TAP clicked: {screenClicks}");
+        };
+        screen.Root.AddChild(screenButton);
+        screen.Root.AddChild(
+            new UIText(res)
+            {
+                Name = "ScreenButtonText",
+                FontId = screenFonts,
+                FontSize = 18,
+                color = new RgbaFloat(0.9f, 0.95f, 1f, 1f),
+                XAlignment = Alignment.Center,
+                YAlignment = Alignment.Center,
+                Text = "TAP",
+                Position = new Coord2(new Vector2(152f, 102f), Vector2.Zero),
+                Size = new Coord2(new Vector2(78f, 34f), Vector2.Zero),
+                TouchMode = TouchMode.None,
+            }
+        );
+
+        // 底部装饰条
+        screen.Root.AddChild(
+            new UIBox
+            {
+                Name = "ScreenBar",
+                color = new RgbaFloat(0.45f, 0.55f, 1f, 1f),
+                Position = new Coord2(new Vector2(10f, 104f), Vector2.Zero),
+                Size = new Coord2(new Vector2(120f, 6f), Vector2.Zero),
+                TouchMode = TouchMode.None,
+            }
+        );
+
+        // 十字准心：跟随指针在屏上的位置（PointerUV 由 ScopeScreenMouseHandler 维护），锁光标时看指针在哪
+        var crossH = new UIBox
+        {
+            Name = "ScreenCrossH",
+            color = new RgbaFloat(1f, 0.35f, 0.35f, 1f),
+            Position = new Coord2(Vector2.Zero, Vector2.Zero),
+            Size = new Coord2(new Vector2(18f, 2f), Vector2.Zero),
+            TouchMode = TouchMode.None,
+            Visible = false,
+        };
+        var crossV = new UIBox
+        {
+            Name = "ScreenCrossV",
+            color = new RgbaFloat(1f, 0.35f, 0.35f, 1f),
+            Position = new Coord2(Vector2.Zero, Vector2.Zero),
+            Size = new Coord2(new Vector2(2f, 18f), Vector2.Zero),
+            TouchMode = TouchMode.None,
+            Visible = false,
+        };
+        screen.Root.AddChild(crossH);
+        screen.Root.AddChild(crossV);
+
+        // Scope → Screen 的输入转发（鼠标/触摸/键盘）；传入输入根，内部输入框才能读 Ctrl/Shift 与剪贴板
+        screen.EnableInput(inputModule.Legacy);
+        scope.AddChild(screen);
 
         // ---- 坐标轴标签（X / Y / Z）：按 gizmo 相机的投影把文字摆到轴尖附近 ----
         const float GizmoSize = 110f;
@@ -549,21 +724,21 @@ public static class Program
                 if (mouseDelta.LengthSquared() > 250f * 250f)
                     mouseDelta = Vector2.Zero;
 
-                Vector3 rot = camera.Rotation;
-                float yaw = rot.Y + mouseDelta.X * LookSensitivity;
-                float pitch = Math.Clamp(rot.X - mouseDelta.Y * LookSensitivity, -89f, 89f);
-                camera.Rotation = new Vector3(pitch, yaw, 0f);
+                Vector3d rot = camera.Rotation;
+                double yaw = rot.Y + mouseDelta.X * LookSensitivity;
+                double pitch = Math.Clamp(rot.X - mouseDelta.Y * LookSensitivity, -89d, 89d);
+                camera.Rotation = new Vector3d(pitch, yaw, 0d);
             }
 
             // -- WASD 只改水平面（Y 强制为 0）；上下只由 Space / Shift 控制 --
-            // 只有视口在焦点链上时才处理这些按键（输入框聚焦时不抢键）。
-            if (viewFocused)
+            // 只有视口在焦点链上、且没有输入框激活时才处理这些按键（打字时不移动）。
+            if (viewFocused && UIInput.FocusedInput == null)
             {
                 float dtSec = Math.Clamp((float)(dt / 1000.0), 0f, 0.1f);
-                float yawRad = camera.Rotation.Y * (MathF.PI / 180f);
+                double yawRad = camera.Rotation.Value.Y * (Math.PI / 180d);
                 // 相机 yaw=0 时朝 +Z（屏幕里），+X 朝右
-                Vector3 forward = new(MathF.Sin(yawRad), 0f, MathF.Cos(yawRad));
-                Vector3 right = new(MathF.Cos(yawRad), 0f, -MathF.Sin(yawRad));
+                Vector3 forward = new((float)Math.Sin(yawRad), 0f, (float)Math.Cos(yawRad));
+                Vector3 right = new((float)Math.Cos(yawRad), 0f, -(float)Math.Sin(yawRad));
 
                 Vector3 horizontal = Vector3.Zero;
                 if (IsPressed(KeyCode.W))
@@ -584,7 +759,7 @@ public static class Program
 
                 Vector3 move = horizontal + vertical;
                 if (move.LengthSquared() > 1e-6f && dtSec > 0f)
-                    camera.Position += Vector3.Normalize(move) * MoveSpeed * dtSec;
+                    camera.Position += (Vector3d)(Vector3.Normalize(move) * MoveSpeed * dtSec);
             }
 
             // 朝向指示器的相机：旋转跟随主相机，位置放在「主轴原点正前方 D 处」——
@@ -605,12 +780,40 @@ public static class Program
             }
 
             float t = (float)clock.Elapsed.TotalSeconds;
-            boxModel.Rotation = new Vector3(t * 25f, t * 40f, 0f);
-            ball.Position = new Vector3(-210f, 20f + MathF.Sin(t * 1.5f) * 35f, -40f);
-            glass.Rotation = new Vector3(0f, t * 60f, 0f);
-            pyramid.Rotation = new Vector3(0f, t * 30f + 45f, 0f);
+            boxModel.Rotation = new Vector3d(t * 25f, t * 40f, 0f);
+            ball.Position = new Vector3d(-210f, 20f + MathF.Sin(t * 1.5f) * 35f, -40f);
+            glass.Rotation = new Vector3d(0f, t * 60f, 0f);
+            pyramid.Rotation = new Vector3d(0f, t * 30f + 45f, 0f);
             // 容器整组旋转（子对象的位置/朝向都跟着转）
-            cluster.Rotation = new Vector3(0f, t * 55f, t * 18f);
+            cluster.Rotation = new Vector3d(0f, t * 55f, t * 18f);
+
+            // 十字准心：每帧用当前指针（UI 空间）做一次拾取，更新屏上的准心位置
+            // （不依赖鼠标移动事件：锁光标 / 程序改光标位置时也能跟手）
+            Vector2 pointerUi = inputModule.Legacy.CursorPosition;
+            ScopeHit screenHit = default;
+            bool pointerOnScreen = false;
+            if (view.TryGetRay(pointerUi, out var pointerRay) && scope.TryPick(pointerRay, out screenHit))
+                pointerOnScreen = ReferenceEquals(screenHit.Target, screen);
+            screen.SetPointer(pointerOnScreen, pointerOnScreen ? screenHit.UV : screen.PointerUV);
+
+            if (screen.PointerInside)
+            {
+                Vector2 p = screen.PointerUV * screen.Size;
+                crossH.Position = new Coord2(new Vector2(p.X - 9f, p.Y - 1f), Vector2.Zero);
+                crossV.Position = new Coord2(new Vector2(p.X - 1f, p.Y - 9f), Vector2.Zero);
+                crossH.Visible = true;
+                crossV.Visible = true;
+            }
+            else
+            {
+                crossH.Visible = false;
+                crossV.Visible = false;
+            }
+
+            // UI 屏：左右摇摆着面向相机；每帧把 UI 子树重画到离屏纹理（必须在主 UI 合成之前）
+            screen.Rotation = new Vector3d(0f, MathF.Sin(t * 0.7f) * 28f, 0f);
+            screen.Render();
+
 
             double spent = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             updateMs = updateMs <= 0 ? spent : updateMs * 0.9 + spent * 0.1;
@@ -627,6 +830,10 @@ public static class Program
                 string text = $"{fps:0} FPS\n{updateMs:0.000} ms";
                 if (!string.Equals(perfText.Text.Value, text, StringComparison.Ordinal))
                     perfText.Text = text;
+
+                string screenLine = $"{fps:0} FPS  #{screenClicks}";
+                if (!string.Equals(screenText.Text.Value, screenLine, StringComparison.Ordinal))
+                    screenText.Text = screenLine;
             }
         };
     }

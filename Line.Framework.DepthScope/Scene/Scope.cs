@@ -1,4 +1,5 @@
 using System.Numerics;
+using Line.Framework.Types;
 
 namespace Line.Framework.DepthScope.Scene;
 
@@ -21,42 +22,196 @@ public sealed class Scope : ScopeContainer
     public ScopeCamera Camera { get; } = new();
 
     /// <summary>
-    /// 光照方向：<b>指向光源</b>的世界空间方向（会归一化）。
+    /// 光照方向：<b>指向光源</b>的世界空间方向（合并时会归一化）。
     /// 默认光从左上方打来（+Y 向下，所以光源在上方 = Y 为负）。
     /// </summary>
-    public Vector3 LightDirection
+    public DynamicValue<Vector3> LightDirection
     {
         get => lightDirection;
         set
         {
-            if (lightDirection == value)
+            if (ReferenceEquals(lightDirection, value))
                 return;
-            lightDirection = value;
+            if (lightDirection != null)
+                lightDirection.OnChange -= HandleChanged;
+            lightDirection = value ?? new(new Vector3(0.3f, -0.7f, -0.5f));
+            lightDirection.OnChange += HandleChanged;
             version++;
         }
     }
 
-    private Vector3 lightDirection = new(0.3f, -0.7f, -0.5f);
+    private DynamicValue<Vector3> lightDirection = new(new Vector3(0.3f, -0.7f, -0.5f));
 
-    /// <summary>环境光强度（0..1）：法线背向光源时保留的最小亮度。</summary>
-    public float AmbientLight
+    /// <summary>环境光强度（0..1，读取时夹取）：法线背向光源时保留的最小亮度。</summary>
+    public DynamicValue<float> AmbientLight
     {
         get => ambient;
         set
         {
-            float v = Math.Clamp(value, 0f, 1f);
-            if (ambient == v)
+            if (ReferenceEquals(ambient, value))
                 return;
-            ambient = v;
+            if (ambient != null)
+                ambient.OnChange -= HandleChanged;
+            ambient = value ?? new(0.35f);
+            ambient.OnChange += HandleChanged;
             version++;
         }
     }
 
-    private float ambient = 0.35f;
+    private DynamicValue<float> ambient = new(0.35f);
+
+    private void HandleChanged<T>(T _) => version++;
 
     /// <inheritdoc/>
     public override void NotifyChanged() => version++;
 
     /// <summary>手动让版本号 +1（例如外部驱动的数据变了）。</summary>
     public void Invalidate() => version++;
+
+    #region 焦点链
+
+    private readonly HashSet<ScopeObject> persistentFocus = [];
+    private readonly Dictionary<ScopeObject, ScopeHit> positionFocus = new();
+    private readonly List<ScopeObject> focusUnion = [];
+    private readonly List<ScopeObject> previousFocus = [];
+
+    /// <summary>当前焦点对象（常焦点 ∪ 位置焦点，无重复）。</summary>
+    public IReadOnlyList<ScopeObject> Focus => focusUnion;
+
+    /// <summary>把「位置焦点」交给射线命中的对象；没命中则清空位置焦点（常焦点不受影响）。</summary>
+    public void FocusAt(ScopeRay worldRay)
+    {
+        positionFocus.Clear();
+        if (TryPick(worldRay, out var hit))
+            positionFocus[hit.Target] = hit;
+        ApplyFocusDiff();
+    }
+
+    /// <summary>把「位置焦点」直接交给指定对象（<c>null</c> 清空位置焦点）。</summary>
+    public void SetFocusPosition(ScopeObject target, ScopeHit hit = default)
+    {
+        positionFocus.Clear();
+        if (target != null)
+            positionFocus[target] = hit;
+        ApplyFocusDiff();
+    }
+
+    /// <summary>清空位置焦点（常焦点不变）。</summary>
+    public void ClearFocusPosition()
+    {
+        if (positionFocus.Count == 0)
+            return;
+        positionFocus.Clear();
+        ApplyFocusDiff();
+    }
+
+    /// <summary>整体替换常焦点名单。</summary>
+    public void SetPersistentFocus(IEnumerable<ScopeObject> targets)
+    {
+        persistentFocus.Clear();
+        if (targets != null)
+            foreach (var t in targets)
+                if (t != null)
+                    persistentFocus.Add(t);
+        ApplyFocusDiff();
+    }
+
+    /// <summary>追加常焦点。</summary>
+    public void AddPersistentFocus(ScopeObject target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        if (persistentFocus.Add(target))
+            ApplyFocusDiff();
+    }
+
+    /// <summary>移除常焦点。</summary>
+    public void RemovePersistentFocus(ScopeObject target)
+    {
+        if (target != null && persistentFocus.Remove(target))
+            ApplyFocusDiff();
+    }
+
+    /// <summary>
+    /// 基于<b>并集</b>做差异派发（与 UI 的焦点系统同一套语义）：
+    /// 离开并集的调 <see cref="ScopeObject.WhenFocusLost"/>，新进并集的调
+    /// <see cref="ScopeObject.WhenFocus(ScopeHit)"/>（位置焦点，带命中）/ <see cref="ScopeObject.WhenFocus()"/>（常焦点）。
+    /// </summary>
+    private void ApplyFocusDiff()
+    {
+        focusUnion.Clear();
+        foreach (var w in persistentFocus)
+            focusUnion.Add(w);
+        foreach (var kv in positionFocus)
+            if (!persistentFocus.Contains(kv.Key))
+                focusUnion.Add(kv.Key);
+
+        foreach (var previous in previousFocus)
+            if (!focusUnion.Contains(previous))
+                previous.WhenFocusLost();
+
+        foreach (var current in focusUnion)
+            if (!previousFocus.Contains(current))
+            {
+                if (positionFocus.TryGetValue(current, out var hit))
+                    current.WhenFocus(hit);
+                else
+                    current.WhenFocus();
+            }
+
+        previousFocus.Clear();
+        previousFocus.AddRange(focusUnion);
+    }
+
+    #endregion
+
+    /// <summary>
+    /// 射线拾取：遍历整棵（可见的）对象树，返回沿射线最近的命中。
+    /// </summary>
+    public bool TryPick(ScopeRay worldRay, out ScopeHit hit)
+    {
+        hit = default;
+        bool found = false;
+        double best = double.MaxValue;
+        PickWalk(this, Matrix4x4d.Identity, worldRay, ref found, ref best, ref hit);
+        return found;
+    }
+
+    private static void PickWalk(
+        ScopeObject obj,
+        in Matrix4x4d parentWorld,
+        ScopeRay worldRay,
+        ref bool found,
+        ref double best,
+        ref ScopeHit hit
+    )
+    {
+        if (!obj.Visible)
+            return;
+
+        Matrix4x4d world = obj.GetLocalMatrix() * parentWorld;
+
+        if (Matrix4x4d.Invert(world, out var inv))
+        {
+            var localRay = new ScopeRay(
+                Vector3d.Transform(worldRay.Origin, inv),
+                Vector3d.TransformNormal(worldRay.Direction, inv)
+            );
+
+            if (obj.TryPick(localRay, out var localHit) && localHit.Distance > 0d && localHit.Distance < best)
+            {
+                best = localHit.Distance;
+                localHit.Target = obj;
+                localHit.WorldPoint = worldRay.PointAt(localHit.Distance);
+                hit = localHit;
+                found = true;
+            }
+        }
+
+        if (obj is ScopeContainer container)
+        {
+            var children = container.Children;
+            for (int i = 0; i < children.Count; i++)
+                PickWalk(children[i], world, worldRay, ref found, ref best, ref hit);
+        }
+    }
 }

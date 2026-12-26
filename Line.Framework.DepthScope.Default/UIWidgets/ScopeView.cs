@@ -4,6 +4,8 @@ using Line.Framework.Types;
 using Line.Framework.UI;
 using Line.Framework.DepthScope.Scene;
 using Line.Framework.DepthScope.Rendering;
+using Line.Framework.Default.IO.Input;
+using Line.Framework.IO;
 
 namespace Line.Framework.DepthScope.UIWidgets;
 
@@ -32,6 +34,7 @@ public sealed class ScopeView : UIContainer
 
     private Scope scope;
     private ScopeCamera camera;
+    private InputManager inputSource;
     private float resolutionScale = 1f;
     private bool rgss;
     private bool asyncRender = true;
@@ -124,6 +127,13 @@ public sealed class ScopeView : UIContainer
     }
 
     /// <summary>
+    /// 锁定光标（窗口相对鼠标模式）时，用它驱动虚拟光标的位置：
+    /// <see cref="Coord2.Offset"/> 是 UI 空间坐标（左上原点、像素）。为 <c>null</c>（默认）时不接管，
+    /// 虚拟光标仍由鼠标增量累加。每帧 Compose 读取一次并写回输入层（锁定模式下只改虚拟位置、不挪系统光标）。
+    /// </summary>
+    public DynamicValue<Coord2> CursorPosition { get; set; }
+
+    /// <summary>
     /// 异步渲染（默认开启）：上一帧的提交还没完成时不再阻塞等待，
     /// 这一帧沿用上一张已完成的纹理（<see cref="ScopeRenderer.Async"/>）。
     /// 关掉后渲染会在需要时同步等待前一次提交完成。
@@ -156,6 +166,20 @@ public sealed class ScopeView : UIContainer
 
     private ScopeCamera ActiveCamera => camera ?? scope?.Camera;
 
+    /// <summary>锁光标时把 <see cref="CursorPosition"/> 写回输入层的虚拟光标位置。</summary>
+    private void ApplyLockedCursor()
+    {
+        if (CursorPosition == null || inputSource == null)
+            return;
+        if (inputSource.Host is not { EnableMouseRelative: true })
+            return;
+        if (!inputSource.TryGetHandler<MouseHandler>(out var mouse))
+            return;
+
+        Coord2 v = CursorPosition.Value;
+        mouse.Position = v.Offset;
+    }
+
     /// <inheritdoc/>
     public override (int start, int count) Compose(
         IArenaWriter arena,
@@ -182,6 +206,9 @@ public sealed class ScopeView : UIContainer
             float scale = inheritedScale * EffectiveScale;
             Vector2 pixelSize = size * scale;
 
+            // 锁定光标时按 CursorPosition（DynamicValue<Coord2>）驱动虚拟光标
+            ApplyLockedCursor();
+
             // 先让上一帧的成品上屏，再决定本帧要不要渲新的。
             renderer.PromotePresentation();
 
@@ -193,7 +220,7 @@ public sealed class ScopeView : UIContainer
             else if (NeedsRefresh(pixelSize))
             {
                 LastFrameRendered = true;
-                Render(pixelSize);
+                Render(pixelSize, scale);
             }
             else
             {
@@ -243,13 +270,13 @@ public sealed class ScopeView : UIContainer
         return false;
     }
 
-    private void Render(Vector2 pixelSize)
+    private void Render(Vector2 pixelSize, float scale)
     {
         var cam = ActiveCamera;
         // 渲染分辨率 / 降采样方式都由 resolutionScale 决定，在 ScopeRenderer 里算。
         // 异步模式下槽位还没空出来时这一帧不提交：保持 last* 不变，下一帧还会再试
         // （期间继续呈现上一张已完成的纹理）。
-        if (!renderer.Submit(scope, cam, pixelSize, resolutionScale, rgss))
+        if (!renderer.Submit(scope, cam, pixelSize, resolutionScale, rgss, scale))
             return;
 
         lastScopeVersion = scope.Version;
@@ -315,6 +342,58 @@ public sealed class ScopeView : UIContainer
         var clipPolygon = inheritedClip.Points;
         quadClipper.ClipAndEmit(clipPolygon, topLeft, topRight, bottomLeft, arena);
         quadClipper.ClipAndEmit(clipPolygon, topRight, bottomLeft, bottomRight, arena);
+    }
+
+    /// <summary>
+    /// 把 UI 空间的指针坐标换算成 Scope 世界射线：先经本控件 view 的逆矩阵得到控件局部坐标，
+    /// 再按控件实际像素尺寸反投影（指针在控件外 / 没有相机时返回 false）。
+    /// </summary>
+    public bool TryGetRay(Vector2 uiPoint, out ScopeRay ray)
+    {
+        ray = default;
+        if (scope == null)
+            return false;
+
+        var cam = ActiveCamera;
+        if (cam == null)
+            return false;
+
+        var view = ParentContainer?.FindView(this);
+        if (view == null)
+            return false;
+
+        Vector2 size = view.Rect.Size;
+        if (size.X <= 0f || size.Y <= 0f)
+            return false;
+
+        if (!Matrix3x2.Invert(view.Matrix, out var inverse))
+            return false;
+
+        Vector2 local = Vector2.Transform(uiPoint, inverse);
+        if (local.X < 0f || local.Y < 0f || local.X > size.X || local.Y > size.Y)
+            return false;
+
+        return cam.TryUnproject(local, size, out ray);
+    }
+
+    /// <summary>
+    /// 把输入源接到本 View 所属 Scope 的根 <c>ScopeInputManager</c> 上：
+    /// 事件坐标按 <paramref name="ingressScale"/> 换算到 UI 空间，
+    /// 拾取时再经 <see cref="TryGetRay"/> 转成世界射线。
+    /// </summary>
+    /// <param name="source">输入源（通常是 <c>InputModule.Input</c>）</param>
+    /// <param name="ingressScale">窗口/UI 坐标缩放（和 UI 根容器用同一个值）</param>
+    /// <param name="pointerPosition">可选：相对鼠标模式下的权威指针 UI 坐标</param>
+    public void ConnectScopeInput(
+        InputManager source,
+        float ingressScale = 1f,
+        Func<Vector2?> pointerPosition = null
+    )
+    {
+        if (scope == null)
+            throw new InvalidOperationException("ScopeView has no Scope; cannot connect input.");
+        inputSource = source;
+        scope.Input.ConnectTo(source, TryGetRay, ingressScale, pointerPosition);
     }
 
     /// <inheritdoc/>

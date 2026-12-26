@@ -119,7 +119,7 @@ public sealed class ScopeGrid : ScopeObject
     }
 
     /// <inheritdoc/>
-    protected override void BuildContent(IScopeVertexWriter writer)
+    protected override void BuildContent(IScopeVertexWriter writer, ScopeBuildContext context)
     {
         float extent = halfCells * cellSize;
         float hw = lineWidth * 0.5f;

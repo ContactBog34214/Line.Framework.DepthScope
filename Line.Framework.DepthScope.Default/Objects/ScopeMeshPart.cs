@@ -31,7 +31,7 @@ public sealed class ScopeMeshPart : ScopeObject
 
     /// <inheritdoc/>
     /// <remarks>顶点按三角形列表展开（每 3 个一组），末尾不足 3 个的忽略。</remarks>
-    protected override void BuildContent(IScopeVertexWriter writer)
+    protected override void BuildContent(IScopeVertexWriter writer, ScopeBuildContext context)
     {
         for (int i = 0; i + 2 < vertices.Length; i += 3)
             writer.Triangle(vertices[i], vertices[i + 1], vertices[i + 2]);

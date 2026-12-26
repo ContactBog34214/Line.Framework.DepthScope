@@ -104,7 +104,7 @@ public sealed class ScopeRenderer : IDisposable
         public int Start;
         public int Count;
         public ITexture Texture;
-        public float DepthSquared;
+        public double DepthSquared;
         public int Order;
     }
 
@@ -238,7 +238,8 @@ public sealed class ScopeRenderer : IDisposable
         ScopeCamera camera,
         Vector2 pixelSize,
         float resolution,
-        bool rgss = false
+        bool rgss = false,
+        float viewScale = 1f
     )
     {
         ArgumentNullException.ThrowIfNull(scope);
@@ -276,7 +277,8 @@ public sealed class ScopeRenderer : IDisposable
         }
 
         // ---- CPU 侧合并（本地顶点 → 世界空间，材质色/不透明度烘进顶点色） ----
-        Compose(scope, camera);
+        // 传给对象的呈现上下文：View 的缩放 + View 实际渲染像素尺寸
+        Compose(scope, camera, new ScopeBuildContext(viewScale, renderSize));
         LastVertexCount = arena.Count;
 
         // ---- 上传顶点 ----
@@ -393,7 +395,7 @@ public sealed class ScopeRenderer : IDisposable
     /// 把 Scene 的顶点合并成一段世界空间流：前段不透明、后段透明（远→近），
     /// 并生成按（材质/贴图）分好的绘制批次。
     /// </summary>
-    private void Compose(Scope scope, ScopeCamera camera)
+    private void Compose(Scope scope, ScopeCamera camera, ScopeBuildContext context)
     {
         opaqueVertices.Clear();
         transparentVertices.Clear();
@@ -402,9 +404,9 @@ public sealed class ScopeRenderer : IDisposable
         arena.Clear();
         batchOrder = 0;
 
-        Vector3 cameraPos = camera.Position;
-        Matrix4x4 scopeWorld = scope.GetLocalMatrix();
-        Walk(scope, scopeWorld, FallbackMaterial, 1f, cameraPos);
+        Vector3d cameraPos = camera.Position;
+        Matrix4x4d scopeWorld = scope.GetLocalMatrix();
+        Walk(scope, scopeWorld, FallbackMaterial, 1f, cameraPos, context);
 
         // 不透明段：直接就是 arena 的前半段（批次里的 Start 已经是最终下标）
         arena.AddRange(opaqueVertices.Span);
@@ -433,20 +435,21 @@ public sealed class ScopeRenderer : IDisposable
 
     private void Walk(
         ScopeObject obj,
-        in Matrix4x4 parentWorld,
+        in Matrix4x4d parentWorld,
         ScopeMaterial inheritedMaterial,
         float inheritedOpacity,
-        Vector3 cameraPos
+        Vector3d cameraPos,
+        ScopeBuildContext context
     )
     {
         if (!obj.Visible)
             return;
 
-        Matrix4x4 world = obj.GetLocalMatrix() * parentWorld;
+        Matrix4x4d world = obj.GetLocalMatrix() * parentWorld;
         ScopeMaterial material = obj.Material ?? inheritedMaterial;
         float opacity = inheritedOpacity * Math.Clamp(obj.Opacity, 0f, 1f);
 
-        obj.EnsureContent();
+        obj.EnsureContent(context);
         var verts = obj.LocalVertices;
         if (verts.Length > 0)
             EmitBlock(obj, verts, world, material, opacity, cameraPos, obj.LocalCenter);
@@ -455,29 +458,29 @@ public sealed class ScopeRenderer : IDisposable
         {
             var children = container.Children;
             for (int i = 0; i < children.Count; i++)
-                Walk(children[i], world, material, opacity, cameraPos);
+                Walk(children[i], world, material, opacity, cameraPos, context);
         }
     }
 
     private void EmitBlock(
         ScopeObject owner,
         ReadOnlySpan<ScopeVertex> verts,
-        in Matrix4x4 world,
+        in Matrix4x4d world,
         ScopeMaterial material,
         float opacity,
-        Vector3 cameraPos,
-        Vector3 localCenter
+        Vector3d cameraPos,
+        Vector3d localCenter
     )
     {
         // 法线矩阵 = 世界矩阵的逆转置（非均匀缩放时方向才正确）
-        Matrix4x4 normalMatrix;
-        if (!Matrix4x4.Invert(world, out var inv))
+        Matrix4x4d normalMatrix;
+        if (!Matrix4x4d.Invert(world, out var inv))
             normalMatrix = world;
         else
-            normalMatrix = Matrix4x4.Transpose(inv);
+            normalMatrix = Matrix4x4d.Transpose(inv);
 
-        Vector3 worldCenter = Vector3.Transform(localCenter, world);
-        float depthSquared = (worldCenter - cameraPos).LengthSquared();
+        Vector3d worldCenter = Vector3d.Transform(localCenter, world);
+        double depthSquared = (worldCenter - cameraPos).LengthSquared();
 
         ScopeMaterial current = null;
         Batch batch = default;
@@ -515,11 +518,18 @@ public sealed class ScopeRenderer : IDisposable
 
             ref readonly var v = ref verts[i];
 
-            Vector3 p = Vector3.Transform(v.Position, world);
-            Vector3 n = Vector3.TransformNormal(v.Normal, normalMatrix);
-            float nl = n.Length();
-            if (nl > 1e-8f)
-                n /= nl;
+            // 双精度世界变换 → 先减去相机位置（相机相对渲染）再转 float：
+            // 世界坐标再大（几百万单位）顶点在 GPU 侧也保持小数值、不抖。
+            Vector3d worldPos = Vector3d.Transform(v.Position, world);
+            Vector3 p = (Vector3)(worldPos - cameraPos);
+            Vector3d nd = Vector3d.TransformNormal(v.Normal, normalMatrix);
+            double nl = nd.Length();
+            if (nl > 1e-12)
+                nd = nd / nl;
+            Vector3 n = (Vector3)nd;
+            // 无光照材质：法线清零 → 着色器约定「法线长度为 0 = 原色输出」
+            if (m.Unlit)
+                n = Vector3.Zero;
 
             RgbaFloat mc = m.Color;
             var color = new RgbaFloat(
@@ -991,7 +1001,8 @@ public sealed class ScopeRenderer : IDisposable
 
     private void UpdateFrameUniform(Slot slot, Scope scope, ScopeCamera camera, float viewW, float viewH)
     {
-        Matrix4x4 vp = camera.GetViewProjection(new Vector2(viewW, viewH));
+        // 顶点已是相机相对坐标（渲染器在 CPU 侧减去了相机位置），所以矩阵不含相机平移
+        Matrix4x4 vp = camera.GetCameraRelativeViewProjection(new Vector2(viewW, viewH));
 
         Span<float> data = stackalloc float[FrameUniformBytes / 4];
         var vpFloats = MemoryMarshal.Cast<Matrix4x4, float>(MemoryMarshal.CreateSpan(ref vp, 1));
@@ -1160,12 +1171,14 @@ void main()
     vec3 n = nLen > 1e-4 ? fsin_Normal / nLen : vec3(0.0);
     float ndl = max(dot(n, Light.xyz), 0.0);
     float ambient = clamp(Light.w, 0.0, 1.0);
+    // 法线长度为 0（CPU 端按材质 Unlit 清零）= 不受光照，原色输出
+    float light = nLen > 1e-4 ? (ambient + (1.0 - ambient) * ndl) : 1.0;
 
     vec4 tex = texture(_texture, fsin_UV);
     vec3 base = fsin_Color.rgb * tex.rgb;
     float a = clamp(fsin_Color.a * tex.a, 0.0, 1.0);
 
-    vec3 lit = base * (ambient + (1.0 - ambient) * ndl);
+    vec3 lit = base * light;
     // 预乘 alpha 输出：场景目标里存的就是预乘结果，由还原 pass 转回直通。
     fsout_Color = vec4(lit * a, a);
 }";

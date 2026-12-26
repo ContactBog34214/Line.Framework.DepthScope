@@ -14,7 +14,7 @@ namespace Line.Framework.DepthScope.Materials;
 /// </summary>
 public sealed class ScopeMaterial
 {
-    private RgbaFloat color = new(1f, 1f, 1f, 1f);
+    private DynamicValue<RgbaFloat> color = new(new RgbaFloat(1f, 1f, 1f, 1f));
     private bool transparent;
     private ITexture texture;
 
@@ -35,17 +35,40 @@ public sealed class ScopeMaterial
     }
 
     /// <summary>材质色（与顶点色、对象透明度相乘）。</summary>
-    public RgbaFloat Color
+    public DynamicValue<RgbaFloat> Color
     {
         get => color;
         set
         {
-            if (color.Equals(value))
+            if (ReferenceEquals(color, value))
                 return;
-            color = value;
+            if (color != null)
+                color.OnChange -= HandleChanged;
+            color = value ?? new(new RgbaFloat(1f, 1f, 1f, 1f));
+            color.OnChange += HandleChanged;
             Changed?.Invoke(this);
         }
     }
+
+    private void HandleChanged(RgbaFloat _) => Changed?.Invoke(this);
+
+    /// <summary>
+    /// 是否不受光照（原色输出，亮度 = 顶点色 × 材质色 × 贴图）。
+    /// <para>合并顶点时会把法线清零；着色器约定「法线长度为 0 = 无光照」。</para>
+    /// </summary>
+    public bool Unlit
+    {
+        get => unlit;
+        set
+        {
+            if (unlit == value)
+                return;
+            unlit = value;
+            Changed?.Invoke(this);
+        }
+    }
+
+    private bool unlit;
 
     /// <summary>是否走透明段（不写深度、按距离排序）。</summary>
     public bool Transparent

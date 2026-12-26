@@ -11,23 +11,28 @@ namespace Line.Framework.DepthScope.Objects;
 /// </summary>
 public sealed class ScopeBall : ScopeObject
 {
-    private float radius = 0.5f;
     private int segments = 16;
     private int rings = 12;
 
     /// <summary>半径。</summary>
-    public float Radius
+    public DynamicValue<float> Radius
     {
         get => radius;
         set
         {
-            float v = MathF.Max(value, 0f);
-            if (radius == v)
+            if (ReferenceEquals(radius, value))
                 return;
-            radius = v;
+            if (radius != null)
+                radius.OnChange -= HandleRadiusChanged;
+            radius = value ?? new(0.5f);
+            radius.OnChange += HandleRadiusChanged;
             InvalidateContent();
         }
     }
+
+    private DynamicValue<float> radius = new(0.5f);
+
+    private void HandleRadiusChanged(float _) => InvalidateContent();
 
     /// <summary>经线分段数（绕 Y 轴，最小 3）。</summary>
     public int Segments
@@ -58,9 +63,10 @@ public sealed class ScopeBall : ScopeObject
     }
 
     /// <inheritdoc/>
-    protected override void BuildContent(IScopeVertexWriter writer)
+    protected override void BuildContent(IScopeVertexWriter writer, ScopeBuildContext context)
     {
-        if (radius <= 0f)
+        float radiusValue = radius.Value;
+        if (radiusValue <= 0f)
             return;
 
         var white = new RgbaFloat(1f, 1f, 1f, 1f);
@@ -73,7 +79,7 @@ public sealed class ScopeBall : ScopeObject
             float ny = -MathF.Cos(phi); // 极轴沿 Y
             float nz = sinPhi * MathF.Sin(theta);
             var n = new Vector3(nx, ny, nz);
-            return new ScopeVertex(n * radius, n, white);
+            return new ScopeVertex(n * radiusValue, n, white);
         }
 
         for (int r = 0; r < rings; r++)

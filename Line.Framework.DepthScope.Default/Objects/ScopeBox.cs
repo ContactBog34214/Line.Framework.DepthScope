@@ -15,19 +15,24 @@ namespace Line.Framework.DepthScope.Objects;
 public sealed class ScopeBox : ScopeObject
 {
     /// <summary>盒体尺寸（X 宽、Y 高、Z 深）。</summary>
-    public Vector3 Size
+    public DynamicValue<Vector3> Size
     {
         get => size;
         set
         {
-            if (size == value)
+            if (ReferenceEquals(size, value))
                 return;
-            size = value;
+            if (size != null)
+                size.OnChange -= HandleSizeChanged;
+            size = value ?? new(Vector3.One);
+            size.OnChange += HandleSizeChanged;
             InvalidateContent();
         }
     }
 
-    private Vector3 size = Vector3.One;
+    private DynamicValue<Vector3> size = new(Vector3.One);
+
+    private void HandleSizeChanged(Vector3 _) => InvalidateContent();
 
     /// <summary>
     /// 每面材质覆盖，下标：0 = +X、1 = -X、2 = +Y（下）、3 = -Y（上）、4 = +Z、5 = -Z。
@@ -56,11 +61,12 @@ public sealed class ScopeBox : ScopeObject
     }
 
     /// <inheritdoc/>
-    protected override void BuildContent(IScopeVertexWriter writer)
+    protected override void BuildContent(IScopeVertexWriter writer, ScopeBuildContext context)
     {
-        float hx = size.X * 0.5f;
-        float hy = size.Y * 0.5f;
-        float hz = size.Z * 0.5f;
+        Vector3 sz = size.Value;
+        float hx = sz.X * 0.5f;
+        float hy = sz.Y * 0.5f;
+        float hz = sz.Z * 0.5f;
         if (hx <= 0f || hy <= 0f || hz <= 0f)
             return;
 
