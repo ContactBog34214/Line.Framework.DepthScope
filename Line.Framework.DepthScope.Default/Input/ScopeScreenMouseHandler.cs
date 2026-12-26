@@ -31,13 +31,17 @@ public sealed class ScopeScreenMouseHandler : ScopeMouseHandler
         HitMove += (_, h) =>
         {
             Vector2 p = ToUi(h);
+            screen.SetPointer(true, h.UV);
             Dispatch(new MouseMotionEvent(null, TimeSpan.Zero, p, p - lastUiPoint, default));
             lastUiPoint = p;
         };
 
+        HitLeave += (_, _) => screen.SetPointer(false, screen.PointerUV);
+
         HitDown += (_, h, button) =>
         {
             Vector2 p = ToUi(h);
+            screen.SetPointer(true, h.UV);
             pressPoint = p;
             pressActive = true;
             lastUiPoint = p;

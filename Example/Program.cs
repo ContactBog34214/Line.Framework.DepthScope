@@ -518,7 +518,11 @@ public static class Program
             Position = new Coord2(new Vector2(152f, 102f), Vector2.Zero),
             Size = new Coord2(new Vector2(78f, 34f), Vector2.Zero),
         };
-        screenButton.WhenClick += (_, _) => screenClicks++;
+        screenButton.WhenClick += (_, _) =>
+        {
+            screenClicks++;
+            Log.Info($"[Example] Screen TAP clicked: {screenClicks}");
+        };
         screen.Root.AddChild(screenButton);
         screen.Root.AddChild(
             new UIText(res)
@@ -547,6 +551,28 @@ public static class Program
                 TouchMode = TouchMode.None,
             }
         );
+
+        // 十字准心：跟随指针在屏上的位置（PointerUV 由 ScopeScreenMouseHandler 维护），锁光标时看指针在哪
+        var crossH = new UIBox
+        {
+            Name = "ScreenCrossH",
+            color = new RgbaFloat(1f, 0.35f, 0.35f, 1f),
+            Position = new Coord2(Vector2.Zero, Vector2.Zero),
+            Size = new Coord2(new Vector2(18f, 2f), Vector2.Zero),
+            TouchMode = TouchMode.None,
+            Visible = false,
+        };
+        var crossV = new UIBox
+        {
+            Name = "ScreenCrossV",
+            color = new RgbaFloat(1f, 0.35f, 0.35f, 1f),
+            Position = new Coord2(Vector2.Zero, Vector2.Zero),
+            Size = new Coord2(new Vector2(2f, 18f), Vector2.Zero),
+            TouchMode = TouchMode.None,
+            Visible = false,
+        };
+        screen.Root.AddChild(crossH);
+        screen.Root.AddChild(crossV);
 
         screen.EnableInput(); // Scope → Screen 的指针转发（命中 UV → 内部 UI 坐标）
         scope.AddChild(screen);
@@ -738,9 +764,25 @@ public static class Program
             // 容器整组旋转（子对象的位置/朝向都跟着转）
             cluster.Rotation = new Vector3(0f, t * 55f, t * 18f);
 
+            // 十字准心跟随屏上的指针位置
+            if (screen.PointerInside)
+            {
+                Vector2 p = screen.PointerUV * screen.Size;
+                crossH.Position = new Coord2(new Vector2(p.X - 9f, p.Y - 1f), Vector2.Zero);
+                crossV.Position = new Coord2(new Vector2(p.X - 1f, p.Y - 9f), Vector2.Zero);
+                crossH.Visible = true;
+                crossV.Visible = true;
+            }
+            else
+            {
+                crossH.Visible = false;
+                crossV.Visible = false;
+            }
+
             // UI 屏：左右摇摆着面向相机；每帧把 UI 子树重画到离屏纹理（必须在主 UI 合成之前）
             screen.Rotation = new Vector3(0f, MathF.Sin(t * 0.7f) * 28f, 0f);
             screen.Render();
+
 
             double spent = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             updateMs = updateMs <= 0 ? spent : updateMs * 0.9 + spent * 0.1;

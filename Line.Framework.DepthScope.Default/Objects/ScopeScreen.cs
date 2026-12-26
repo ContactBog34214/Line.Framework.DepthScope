@@ -58,6 +58,20 @@ public sealed class ScopeScreen : ScopeObject
     /// <summary>最近一次 <see cref="Render"/> 用的离屏分辨率（像素）：命中 UV 乘它得到内部 UI 坐标。</summary>
     public Vector2 LastResolution { get; private set; }
 
+    /// <summary>指针最近一次命中本屏时的 UV（左上原点，0..1）。</summary>
+    public Vector2 PointerUV { get; private set; }
+
+    /// <summary>指针当前是否停在本屏上（由 <see cref="ScopeScreenMouseHandler"/> 维护）。</summary>
+    public bool PointerInside { get; private set; }
+
+    /// <summary>由指针处理器调用：更新指针是否在屏上及其 UV。</summary>
+    public void SetPointer(bool inside, Vector2 uv)
+    {
+        PointerInside = inside;
+        if (inside)
+            PointerUV = uv;
+    }
+
     /// <summary>屏幕的世界尺寸（= UI 子树的设计分辨率；离屏分辨率按 View 像素尺寸换算）。</summary>
     public Vector2 Size
     {
@@ -159,6 +173,7 @@ public sealed class ScopeScreen : ScopeObject
 
         root.PropagateRootInput(null);
         Input.Manager.RegisterHandler(new ScopeScreenMouseHandler(Input, this));
+        Input.Manager.RegisterHandler(new ScopeScreenTouchHandler(Input, this));
     }
 
     /// <inheritdoc/>
