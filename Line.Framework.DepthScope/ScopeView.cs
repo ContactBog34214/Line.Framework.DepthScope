@@ -32,6 +32,7 @@ public sealed class ScopeView : UIContainer
     private ScopeCamera camera;
     private float resolutionScale = 1f;
     private bool rgss;
+    private bool asyncRender = true;
     private bool continuous;
     private bool dirty = true;
 
@@ -116,6 +117,24 @@ public sealed class ScopeView : UIContainer
             if (rgss == value)
                 return;
             rgss = value;
+            dirty = true;
+        }
+    }
+
+    /// <summary>
+    /// 异步渲染（默认开启）：上一帧的提交还没完成时不再阻塞等待，
+    /// 这一帧沿用上一张已完成的纹理（<see cref="ScopeRenderer.Async"/>）。
+    /// 关掉后渲染会在需要时同步等待前一次提交完成。
+    /// </summary>
+    public bool AsyncRender
+    {
+        get => asyncRender;
+        set
+        {
+            if (asyncRender == value)
+                return;
+            asyncRender = value;
+            renderer.Async = value;
             dirty = true;
         }
     }
@@ -225,8 +244,11 @@ public sealed class ScopeView : UIContainer
     private void Render(Vector2 pixelSize)
     {
         var cam = ActiveCamera;
-        // 渲染分辨率 / 降采样方式都由 resolutionScale 决定，在 ScopeRenderer 里算
-        renderer.Submit(scope, cam, pixelSize, resolutionScale, rgss);
+        // 渲染分辨率 / 降采样方式都由 resolutionScale 决定，在 ScopeRenderer 里算。
+        // 异步模式下槽位还没空出来时这一帧不提交：保持 last* 不变，下一帧还会再试
+        // （期间继续呈现上一张已完成的纹理）。
+        if (!renderer.Submit(scope, cam, pixelSize, resolutionScale, rgss))
+            return;
 
         lastScopeVersion = scope.Version;
         lastCameraVersion = cam.Version;

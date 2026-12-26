@@ -107,6 +107,13 @@ public sealed class ScopeRenderer : IDisposable
     /// <summary>本次提交是否真的绘制了内容（诊断用）。</summary>
     public bool LastFrameRendered { get; private set; }
 
+    /// <summary>
+    /// 异步渲染（默认开启）：要写入的槽位上一次提交还没完成时不等待 ——
+    /// 这一次 <see cref="Submit"/> 直接放弃、继续呈现上一张已完成的纹理，下一帧再试。
+    /// 关闭时改为同步等待该槽位完成后再渲染。
+    /// </summary>
+    public bool Async { get; set; } = true;
+
     /// <param name="device">渲染线程所属设备。</param>
     /// <param name="quadLayout">UI 主渲染器采样纹理用的资源布局（合成 quad 用）。</param>
     /// <param name="bufferCount">离屏槽位数（最低 1，默认 2）。</param>
@@ -213,7 +220,8 @@ public sealed class ScopeRenderer : IDisposable
     /// <param name="pixelSize">视口像素尺寸（= 控件在屏幕上的最终像素大小）</param>
     /// <param name="resolution">超采样倍率：<c>&gt; 0</c> = 按该倍数渲染再降采样回 1×；其余按 1×。</param>
     /// <param name="rgss">是否使用 RGSS（旋转网格 4 点）降采样；可与任意正数倍率叠加。</param>
-    public void Submit(
+    /// <returns>true = 本帧真的提交了一次渲染；false = 异步模式下因槽位未完成而跳过。</returns>
+    public bool Submit(
         Scope scope,
         ScopeCamera camera,
         Vector2 pixelSize,
@@ -242,10 +250,15 @@ public sealed class ScopeRenderer : IDisposable
         var slot = slots[writeIndex];
 
         // 复用槽位前确认上一次使用它的提交已完成。
+        // 异步模式：还没完成就跳过本帧（继续用上一帧结果），不在这里阻塞等待。
         if (slot.Fence != null)
         {
             if (!slot.Fence.IsSignaled)
+            {
+                if (Async)
+                    return false;
                 slot.Fence.Wait();
+            }
             slot.Fence.Dispose();
             slot.Fence = null;
         }
@@ -328,12 +341,14 @@ public sealed class ScopeRenderer : IDisposable
         bool presentNow = immediateMode || slots.Length == 1 || presentedIndex < 0;
         if (presentNow)
         {
-            if (fence != null)
+            // 异步模式不在这里等 fence：同队列提交顺序保证后续采样发生在本次渲染之后
+            if (fence != null && !Async)
                 fence.Wait();
             presentedIndex = writeIndex;
         }
         writeIndex = (writeIndex + 1) % slots.Length;
         LastFrameRendered = true;
+        return true;
     }
 
     /// <summary>
