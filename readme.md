@@ -4,10 +4,17 @@
 
 ## Structure
 
-| Project | Description |
-|---|---|
-| `Line.Framework.DepthScope` | Core: `Scope`, `ScopeContainer`, `ScopeObject`, `ScopeMeshObject`, `ScopeOBJ`, `ScopeMaterial`, camera, vertex writers, `ScopeView`, `ScopeRenderer` |
-| `Line.Framework.DepthScope.Default` | Default implementations that depend on `Line.Framework.Default`: `ScreenScopeObject` |
+| Project | Namespace | Folder | Contents |
+|---|---|---|---|
+| `Line.Framework.DepthScope` (Core) | `Line.Framework.DepthScope.Scene` | `Scene/` | `Scope`, `ScopeContainer`, `ScopeObject`, `ScopeCamera` |
+| | `Line.Framework.DepthScope.Materials` | `Materials/` | `ScopeMaterial` |
+| | `Line.Framework.DepthScope.Graphics` | `Graphics/` | `ScopeVertex`, `IScopeVertexWriter`, `ScopeVertexSink` |
+| `Line.Framework.DepthScope.Default` | `Line.Framework.DepthScope.Objects` | `Objects/` | `ScopeBox`, `ScopeBall`, `ScopeGrid`, `ScopeOBJ`, `ScopeMeshPart` |
+| | `Line.Framework.DepthScope.Rendering` | `Rendering/` | `ScopeRenderer` |
+| | `Line.Framework.DepthScope.UIWidgets` | `UIWidgets/` | `ScopeView` |
+
+The core library only contains the scene model and its contracts; default implementations
+(renderer, view, primitive objects) live in the Default project.
 
 ## Dependencies
 
