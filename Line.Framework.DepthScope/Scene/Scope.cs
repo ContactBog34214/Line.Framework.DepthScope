@@ -199,11 +199,20 @@ public sealed class Scope : ScopeContainer
     }
 
     /// <summary>依次执行拾取过滤器：全部通过才返回 true。</summary>
-    private bool PassesHitTest(ScopeRay ray, in ScopeHit candidate)
+    private bool PassesHitTest(ScopeRay ray, in ScopeHit candidate) =>
+        PassesFilters(hitTestFilters, ray, candidate);
+
+    private static bool PassesFilters(
+        List<Func<ScopeRay, ScopeHit, bool>> filters,
+        ScopeRay ray,
+        in ScopeHit candidate
+    )
     {
-        for (int i = 0; i < hitTestFilters.Count; i++)
+        if (filters == null)
+            return true;
+        for (int i = 0; i < filters.Count; i++)
         {
-            if (!hitTestFilters[i](ray, candidate))
+            if (!filters[i](ray, candidate))
                 return false;
         }
         return true;
@@ -211,22 +220,70 @@ public sealed class Scope : ScopeContainer
 
     /// <summary>
     /// 射线拾取：遍历整棵（可见的）对象树，返回沿射线最近的命中。
-    /// <para>遵守 3D Clip（命中点必须在裁剪区内）与 <see cref="HitTestFilter"/> 的追加条件。</para>
+    /// <para>
+    /// 遵守 3D Clip（命中点必须在裁剪区内）、对象的 <see cref="ScopeObject.HitTest"/>
+    /// 与 <see cref="HitTestFilter"/> 的追加条件。
+    /// </para>
     /// </summary>
-    public bool TryPick(ScopeRay worldRay, out ScopeHit hit)
+    public bool TryPick(ScopeRay worldRay, out ScopeHit hit) =>
+        PickFrom(this, worldRay, double.MaxValue, out hit) != null;
+
+    /// <summary>
+    /// 受限射线拾取：只从 <paramref name="start"/> 的子树里找（对应 UI 的
+    /// <c>UIContainer.HitTest</c> / <c>GetWidgetAt</c>），并且只考虑距离 ≤
+    /// <paramref name="maxDistance"/> 的命中。返回值是最近的对象（没有则 <c>null</c>）。
+    /// <para>
+    /// 容器命中后会递归进它的子对象找真正碰到的控件；祖先容器的裁剪区
+    /// （<see cref="ScopeContainer.ClipChildren"/>）照样生效。
+    /// </para>
+    /// </summary>
+    public ScopeObject PickFrom(
+        ScopeObject start,
+        ScopeRay worldRay,
+        double maxDistance,
+        out ScopeHit hit
+    )
     {
+        ArgumentNullException.ThrowIfNull(start);
         hit = default;
+        if (maxDistance <= 0d)
+            return null;
+
         Layout();
+
+        // start 不在根下时，祖先容器的裁剪区也要继承
+        ScopeClipVolume inheritedClip = default;
+        if (!ReferenceEquals(start, this))
+        {
+            var ancestors = new List<ScopeContainer>();
+            for (var p = start.Parent; p != null; p = p.Parent)
+            {
+                if (p is ScopeContainer container)
+                    ancestors.Add(container);
+            }
+            for (int i = ancestors.Count - 1; i >= 0; i--)
+            {
+                var container = ancestors[i];
+                if (container.ClipChildren.Value)
+                {
+                    inheritedClip = inheritedClip.Intersect(
+                        container.LocalClipVolume.Transformed(container.WorldMatrix)
+                    );
+                }
+            }
+        }
+
         bool found = false;
-        double best = double.MaxValue;
-        PickWalk(this, worldRay, default, ref found, ref best, ref hit);
-        return found;
+        double best = maxDistance;
+        PickWalk(start, worldRay, inheritedClip, hitTestFilters, ref found, ref best, ref hit);
+        return found ? hit.Target : null;
     }
 
-    private void PickWalk(
+    internal static void PickWalk(
         ScopeObject obj,
         ScopeRay worldRay,
         ScopeClipVolume inheritedClip,
+        List<Func<ScopeRay, ScopeHit, bool>> filters,
         ref bool found,
         ref double best,
         ref ScopeHit hit
@@ -247,20 +304,29 @@ public sealed class Scope : ScopeContainer
                 Vector3d.TransformNormal(worldRay.Direction, inv)
             );
 
-            if (obj.TryPick(localRay, out var localHit) && localHit.Distance > 0d && localHit.Distance < best)
+            if (obj.TryPick(localRay, out var localHit))
             {
-                Vector3d worldPoint = worldRay.PointAt(localHit.Distance);
-                // 裁剪：命中点必须在裁剪区内（硬性前提）
-                if (clip.Contains(worldPoint))
+                // 本地空间命中的距离不是世界距离（对象带缩放时差一个比例）：
+                // 把命中点换回世界空间再投影到射线上得到真正的世界距离。
+                Vector3d localWorldPoint = Vector3d.Transform(localHit.LocalPoint, obj.WorldMatrix);
+                double worldDistance = Vector3d.Dot(localWorldPoint - worldRay.Origin, worldRay.Direction);
+                if (worldDistance > 0d && worldDistance < best)
                 {
-                    localHit.Target = obj;
-                    localHit.WorldPoint = worldPoint;
-                    // 追加的检测流程（HitTestFilter）
-                    if (PassesHitTest(worldRay, localHit))
+                    Vector3d worldPoint = worldRay.PointAt(worldDistance);
+                    // 裁剪：命中点必须在裁剪区内（硬性前提）
+                    if (clip.Contains(worldPoint))
                     {
-                        best = localHit.Distance;
-                        hit = localHit;
-                        found = true;
+                        localHit.Target = obj;
+                        localHit.Distance = worldDistance;
+                        localHit.WorldPoint = worldPoint;
+                        // 对象的补充判定（例如 ScopeScreen：点上没控件就不算命中）
+                        // + 追加的检测流程（HitTestFilter）
+                        if (obj.HitTest(localHit) && PassesFilters(filters, worldRay, localHit))
+                        {
+                            best = worldDistance;
+                            hit = localHit;
+                            found = true;
+                        }
                     }
                 }
             }
@@ -270,7 +336,7 @@ public sealed class Scope : ScopeContainer
         {
             var children = childrenOwner.Children;
             for (int i = 0; i < children.Count; i++)
-                PickWalk(children[i], worldRay, clip, ref found, ref best, ref hit);
+                PickWalk(children[i], worldRay, clip, filters, ref found, ref best, ref hit);
         }
     }
 }

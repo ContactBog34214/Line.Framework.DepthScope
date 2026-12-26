@@ -77,6 +77,60 @@ public class ScopeContainer : ScopeObject
         // 容器自己不带几何：子对象的顶点由顶点管线统一收集。
     }
 
+    /// <summary>
+    /// 射线获取指定位置的控件（对应 UI 的 <c>UIContainer.GetWidgetAt</c>，3D 版用射线）。
+    /// <para>
+    /// 传入世界空间原点、方向（内部归一化）与最大距离；返回该子树里沿射线最先碰到的对象
+    /// （没有则 <c>null</c>）。几何上碰到的是容器就递归进它的子对象找真正碰到的控件。
+    /// </para>
+    /// <para>
+    /// 与 <see cref="Scope.TryPick"/> 同一套规则：遵守 3D Clip、对象的
+    /// <see cref="ScopeObject.HitTest"/> 与 <see cref="Scope.HitTestFilter"/>；
+    /// 结果通过 <paramref name="hit"/> 带回。
+    /// </para>
+    /// </summary>
+    public ScopeObject GetObjectAt(
+        Vector3d origin,
+        Vector3d direction,
+        double distance,
+        out ScopeHit hit
+    )
+    {
+        hit = default;
+        double len = direction.Length();
+        if (len < 1e-12 || distance <= 0d)
+            return null;
+        var ray = new ScopeRay(origin, direction / len);
+
+        // 找到所属的 Scope 根：拾取要用整棵树的世界矩阵与裁剪链
+        Scope scope = this as Scope;
+        if (scope == null)
+        {
+            for (var p = Parent; p != null; p = p.Parent)
+            {
+                if (p is Scope s)
+                {
+                    scope = s;
+                    break;
+                }
+            }
+        }
+
+        if (scope != null)
+            return scope.PickFrom(this, ray, distance, out hit);
+
+        // 没挂在 Scope 下：把本子树当作独立世界（恒等变换）刷新布局后直接拾取
+        UpdateLayout(Matrix4x4d.Identity);
+        bool found = false;
+        double best = distance;
+        Scope.PickWalk(this, ray, default, null, ref found, ref best, ref hit);
+        return found ? hit.Target : null;
+    }
+
+    /// <summary>同上，不需要命中详情时用。</summary>
+    public ScopeObject GetObjectAt(Vector3d origin, Vector3d direction, double distance) =>
+        GetObjectAt(origin, direction, distance, out _);
+
     #region 布局管线（递归子级）
 
     /// <inheritdoc/>

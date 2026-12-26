@@ -73,6 +73,33 @@ public sealed class ScopeScreen : ScopeObject
             PointerUV = uv;
     }
 
+    /// <summary>
+    /// 屏内 UI 的命中测试（对应 UI 容器的 <c>HitTest</c> / <c>GetWidgetAt</c>）。
+    /// <paramref name="uiPoint"/> 是屏内 UI 坐标（左上原点、像素；= UV × <see cref="LastResolution"/>）。
+    /// <para>
+    /// 用内部 UI 根容器的命中测试判断：命中了某个子控件（前面的控件会挡住后面的），
+    /// 或者顶层容器的 <c>TouchMode</c> 本身就是 <c>All</c>（容器自己吃下点击）→ <c>true</c>；
+    /// 都没碰到 → <c>false</c>。
+    /// </para>
+    /// </summary>
+    public bool HitTest(Vector2 uiPoint) => root.HitTest(uiPoint, out _) != null;
+
+    /// <summary>按屏上 UV（0..1，左上原点）做屏内命中测试。</summary>
+    public bool HitTestUV(Vector2 uv)
+    {
+        Vector2 res = LastResolution;
+        if (res.X <= 0f || res.Y <= 0f)
+            return false;
+        return HitTest(new Vector2(uv.X * res.X, uv.Y * res.Y));
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// 3D 射线打到屏幕上时再用屏内 UI 的命中测试过滤：点到没有控件的地方不算命中本屏
+    /// （射线继续往后找），因此屏上的鼠标 / 触摸输入只落在控件上（会被前面的控件挡住）。
+    /// </remarks>
+    public override bool HitTest(in ScopeHit hit) => HitTestUV(hit.UV);
+
     /// <summary>屏幕的世界尺寸（= UI 子树的设计分辨率；离屏分辨率按 View 像素尺寸换算）。</summary>
     public DynamicValue<Vector2> Size
     {

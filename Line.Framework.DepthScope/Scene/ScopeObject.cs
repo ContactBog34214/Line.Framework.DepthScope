@@ -219,6 +219,14 @@ public abstract class ScopeObject
     internal void ReparentInput() => input?.SetParent(Parent?.Input);
 
     /// <summary>
+    /// 候选命中的补充判定（对应 UI 控件的 <c>HitTest(local, size)</c>）：
+    /// <c>Scope.TryPick</c> 算出几何命中后调用；返回 <c>false</c> 时这次命中作废，
+    /// 继续找更远的候选。默认 <c>true</c>。
+    /// <para>例如 <c>ScopeScreen</c> 用它把「点上没有 UI 控件」的位置排除掉。</para>
+    /// </summary>
+    public virtual bool HitTest(in ScopeHit hit) => true;
+
+    /// <summary>
     /// 本地空间射线拾取（<paramref name="localRay"/> 的 Direction 可以未归一化，
     /// 此时 <see cref="ScopeHit.Distance"/> 与入参同一尺度）。
     /// <para>默认实现：本地包围盒（AABB）求交 —— 对 Box 这类几何就是精确的。</para>
