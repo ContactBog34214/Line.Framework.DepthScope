@@ -184,17 +184,17 @@ public sealed class ScopeScreen : ScopeObject
 
     private void HandleSizeChanged(Vector2 _) => InvalidateContent();
 
-    private DynamicValue<bool> doubleSided = new(false, false);
+    private DynamicValue<bool> doubleSided = new(true, false);
 
     /// <summary>
-    /// 是否双面（默认 <c>false</c> = 单面：只画正面、也只从正面能点到）。
-    /// <para>
-    /// <c>false</c>：只渲染正面（朝 -Z，默认相机一侧），背面不画也不可点
-    /// —— 从屏背面点击不会被算作命中（射线继续往后找）。
-    /// </para>
+    /// 是否双面（默认 <c>true</c> = 正背两面都渲染、两侧都能点到）。
     /// <para>
     /// <c>true</c>：背面也渲染（多写一份反向绕序 + 反向法线的 quad），
     /// 点击两侧都能命中。
+    /// </para>
+    /// <para>
+    /// <c>false</c>：只渲染正面（朝 -Z，默认相机一侧），背面不画也不可点
+    /// —— 从屏背面点击不会被算作命中（射线继续往后找）。
     /// </para>
     /// </summary>
     public DynamicValue<bool> DoubleSided
@@ -206,7 +206,7 @@ public sealed class ScopeScreen : ScopeObject
                 return;
             if (doubleSided != null)
                 doubleSided.OnChange -= HandleDoubleSidedChanged;
-            doubleSided = value ?? new(false, false);
+            doubleSided = value ?? new(true, false);
             doubleSided.OnChange += HandleDoubleSidedChanged;
             InvalidateContent();
         }
