@@ -195,6 +195,16 @@ public sealed class ScopeInputManager
         };
         hasPointer = true;
 
+        // 点击聚焦（与 UI 的点击聚焦对称）：按下的那一刻把焦点交给射线命中的对象，
+        // 点空则清空位置焦点。只有接了换算器的根管理器（Owner 是 Scope）才做。
+        if (evt is Line.Framework.IO.Events.MouseButtonEvent { IsDown: true } && Owner is Scope clickScope)
+        {
+            if (TryGetPointerRay(out var ray))
+                clickScope.FocusAt(ray);
+            else
+                clickScope.ClearFocusPosition();
+        }
+
         Dispatch(scaled);
     }
 

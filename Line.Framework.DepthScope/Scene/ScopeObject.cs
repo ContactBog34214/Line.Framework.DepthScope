@@ -165,6 +165,19 @@ public abstract class ScopeObject
         return world;
     }
 
+    #region 焦点
+
+    /// <summary>成为焦点（位置焦点：带这次命中的信息）。</summary>
+    public virtual void WhenFocus(ScopeHit hit) { }
+
+    /// <summary>成为焦点（常焦点）。</summary>
+    public virtual void WhenFocus() { }
+
+    /// <summary>失去全部焦点（位置焦点与常焦点都不再包含本对象）。</summary>
+    public virtual void WhenFocusLost() { }
+
+    #endregion
+
     #region 拾取与输入
 
     private ScopeInputManager input;

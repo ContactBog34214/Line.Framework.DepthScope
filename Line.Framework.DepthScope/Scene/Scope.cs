@@ -68,6 +68,102 @@ public sealed class Scope : ScopeContainer
     /// <summary>手动让版本号 +1（例如外部驱动的数据变了）。</summary>
     public void Invalidate() => version++;
 
+    #region 焦点链
+
+    private readonly HashSet<ScopeObject> persistentFocus = [];
+    private readonly Dictionary<ScopeObject, ScopeHit> positionFocus = new();
+    private readonly List<ScopeObject> focusUnion = [];
+    private readonly List<ScopeObject> previousFocus = [];
+
+    /// <summary>当前焦点对象（常焦点 ∪ 位置焦点，无重复）。</summary>
+    public IReadOnlyList<ScopeObject> Focus => focusUnion;
+
+    /// <summary>把「位置焦点」交给射线命中的对象；没命中则清空位置焦点（常焦点不受影响）。</summary>
+    public void FocusAt(ScopeRay worldRay)
+    {
+        positionFocus.Clear();
+        if (TryPick(worldRay, out var hit))
+            positionFocus[hit.Target] = hit;
+        ApplyFocusDiff();
+    }
+
+    /// <summary>把「位置焦点」直接交给指定对象（<c>null</c> 清空位置焦点）。</summary>
+    public void SetFocusPosition(ScopeObject target, ScopeHit hit = default)
+    {
+        positionFocus.Clear();
+        if (target != null)
+            positionFocus[target] = hit;
+        ApplyFocusDiff();
+    }
+
+    /// <summary>清空位置焦点（常焦点不变）。</summary>
+    public void ClearFocusPosition()
+    {
+        if (positionFocus.Count == 0)
+            return;
+        positionFocus.Clear();
+        ApplyFocusDiff();
+    }
+
+    /// <summary>整体替换常焦点名单。</summary>
+    public void SetPersistentFocus(IEnumerable<ScopeObject> targets)
+    {
+        persistentFocus.Clear();
+        if (targets != null)
+            foreach (var t in targets)
+                if (t != null)
+                    persistentFocus.Add(t);
+        ApplyFocusDiff();
+    }
+
+    /// <summary>追加常焦点。</summary>
+    public void AddPersistentFocus(ScopeObject target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        if (persistentFocus.Add(target))
+            ApplyFocusDiff();
+    }
+
+    /// <summary>移除常焦点。</summary>
+    public void RemovePersistentFocus(ScopeObject target)
+    {
+        if (target != null && persistentFocus.Remove(target))
+            ApplyFocusDiff();
+    }
+
+    /// <summary>
+    /// 基于<b>并集</b>做差异派发（与 UI 的焦点系统同一套语义）：
+    /// 离开并集的调 <see cref="ScopeObject.WhenFocusLost"/>，新进并集的调
+    /// <see cref="ScopeObject.WhenFocus(ScopeHit)"/>（位置焦点，带命中）/ <see cref="ScopeObject.WhenFocus()"/>（常焦点）。
+    /// </summary>
+    private void ApplyFocusDiff()
+    {
+        focusUnion.Clear();
+        foreach (var w in persistentFocus)
+            focusUnion.Add(w);
+        foreach (var kv in positionFocus)
+            if (!persistentFocus.Contains(kv.Key))
+                focusUnion.Add(kv.Key);
+
+        foreach (var previous in previousFocus)
+            if (!focusUnion.Contains(previous))
+                previous.WhenFocusLost();
+
+        foreach (var current in focusUnion)
+            if (!previousFocus.Contains(current))
+            {
+                if (positionFocus.TryGetValue(current, out var hit))
+                    current.WhenFocus(hit);
+                else
+                    current.WhenFocus();
+            }
+
+        previousFocus.Clear();
+        previousFocus.AddRange(focusUnion);
+    }
+
+    #endregion
+
     /// <summary>
     /// 射线拾取：遍历整棵（可见的）对象树，返回沿射线最近的命中。
     /// </summary>

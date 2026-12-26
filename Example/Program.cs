@@ -178,6 +178,19 @@ public static class Program
         };
         boxModel.Input.Manager.RegisterHandler(boxHandler);
 
+        // 键盘输入：只有盒子在 Scope 焦点链上（点中它之后）才收键 —— 按 R 换色
+        var boxKeys = new ScopeKeyboardHandler(boxModel.Input);
+        boxKeys.KeyDown += key =>
+        {
+            if (key != KeyCode.R)
+                return;
+            boxMat.Color =
+                boxMat.Color.Value.B > 0.9f
+                    ? new RgbaFloat(0.9f, 0.3f, 0.8f, 1f)
+                    : new RgbaFloat(0.45f, 0.55f, 1f, 1f);
+        };
+        boxModel.Input.Manager.RegisterHandler(boxKeys);
+
         // ---- 贴图：解码内嵌的 PNG 并只绑到盒子的 -Z 面（index 5，默认相机看到的那面）----
         using (var logoStream = Assembly
             .GetExecutingAssembly()

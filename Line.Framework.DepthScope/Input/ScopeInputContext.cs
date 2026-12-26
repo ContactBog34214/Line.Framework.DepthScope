@@ -23,6 +23,31 @@ public sealed class ScopeInputContext
     public bool TryGetPointerRay(out ScopeRay ray) => Manager.TryGetPointerRay(out ray);
 
     /// <summary>
+    /// 所属对象（或其后代）是否在所属 Scope 的焦点链上（= 当前有焦点）。
+    /// 与 UI 的 <c>UIInputContext.IsOwnerFocused</c> 同一套判断。
+    /// </summary>
+    public bool IsOwnerFocused
+    {
+        get
+        {
+            ScopeObject root = Owner;
+            while (root.Parent != null)
+                root = root.Parent;
+            if (root is not Scope scope)
+                return false;
+
+            foreach (var focused in scope.Focus)
+            {
+                for (ScopeObject o = focused; o != null; o = o.Parent)
+                    if (ReferenceEquals(o, Owner))
+                        return true;
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>
     /// 指针射线当前是否命中 <see cref="Owner"/>（且它是这条射线命中的<b>最近</b>对象）。
     /// </summary>
     public bool TryHitOwner(out ScopeHit hit)
