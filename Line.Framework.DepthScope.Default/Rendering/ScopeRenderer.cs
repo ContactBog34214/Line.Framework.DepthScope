@@ -520,6 +520,9 @@ public sealed class ScopeRenderer : IDisposable
             float nl = n.Length();
             if (nl > 1e-8f)
                 n /= nl;
+            // 无光照材质：法线清零 → 着色器约定「法线长度为 0 = 原色输出」
+            if (m.Unlit)
+                n = Vector3.Zero;
 
             RgbaFloat mc = m.Color;
             var color = new RgbaFloat(
@@ -1160,12 +1163,14 @@ void main()
     vec3 n = nLen > 1e-4 ? fsin_Normal / nLen : vec3(0.0);
     float ndl = max(dot(n, Light.xyz), 0.0);
     float ambient = clamp(Light.w, 0.0, 1.0);
+    // 法线长度为 0（CPU 端按材质 Unlit 清零）= 不受光照，原色输出
+    float light = nLen > 1e-4 ? (ambient + (1.0 - ambient) * ndl) : 1.0;
 
     vec4 tex = texture(_texture, fsin_UV);
     vec3 base = fsin_Color.rgb * tex.rgb;
     float a = clamp(fsin_Color.a * tex.a, 0.0, 1.0);
 
-    vec3 lit = base * (ambient + (1.0 - ambient) * ndl);
+    vec3 lit = base * light;
     // 预乘 alpha 输出：场景目标里存的就是预乘结果，由还原 pass 转回直通。
     fsout_Color = vec4(lit * a, a);
 }";

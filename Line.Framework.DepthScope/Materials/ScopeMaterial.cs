@@ -47,6 +47,24 @@ public sealed class ScopeMaterial
         }
     }
 
+    /// <summary>
+    /// 是否不受光照（原色输出，亮度 = 顶点色 × 材质色 × 贴图）。
+    /// <para>合并顶点时会把法线清零；着色器约定「法线长度为 0 = 无光照」。</para>
+    /// </summary>
+    public bool Unlit
+    {
+        get => unlit;
+        set
+        {
+            if (unlit == value)
+                return;
+            unlit = value;
+            Changed?.Invoke(this);
+        }
+    }
+
+    private bool unlit;
+
     /// <summary>是否走透明段（不写深度、按距离排序）。</summary>
     public bool Transparent
     {

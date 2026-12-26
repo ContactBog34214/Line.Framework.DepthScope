@@ -425,6 +425,38 @@ public static class Program
         };
         root.AddChild(chart);
 
+        // ---- 3D 里的 2D UI 屏：ScopeScreen（UI 子树 → 离屏纹理 → 无光照 quad） ----
+        var screen = new ScopeScreen(gpuModule.Device, rendererModule, new Vector2(240f, 150f))
+        {
+            Name = "Screen",
+            Position = new Vector3(0f, -195f, 40f),
+        };
+        screen.Root.AddChild(
+            new UIBox
+            {
+                Name = "ScreenBg",
+                color = new RgbaFloat(0.10f, 0.14f, 0.24f, 1f),
+                Position = new Coord2(Vector2.Zero, Vector2.Zero),
+                Size = new Coord2(Vector2.Zero, Vector2.One),
+                TouchMode = TouchMode.None,
+            }
+        );
+        var screenText = new UIText(res)
+        {
+            Name = "ScreenText",
+            FontId = mono,
+            FontSize = 34,
+            color = new RgbaFloat(0.75f, 0.9f, 1f, 1f),
+            XAlignment = Alignment.Center,
+            YAlignment = Alignment.Center,
+            Text = "-- FPS",
+            Position = new Coord2(Vector2.Zero, Vector2.Zero),
+            Size = new Coord2(Vector2.Zero, Vector2.One),
+            TouchMode = TouchMode.None,
+        };
+        screen.Root.AddChild(screenText);
+        scope.AddChild(screen);
+
         // ---- 坐标轴标签（X / Y / Z）：按 gizmo 相机的投影把文字摆到轴尖附近 ----
         const float GizmoSize = 110f;
         var gizmoOrigin = new Vector2(16f, 16f);
@@ -612,6 +644,10 @@ public static class Program
             // 容器整组旋转（子对象的位置/朝向都跟着转）
             cluster.Rotation = new Vector3(0f, t * 55f, t * 18f);
 
+            // UI 屏：左右摇摆着面向相机；每帧把 UI 子树重画到离屏纹理（必须在主 UI 合成之前）
+            screen.Rotation = new Vector3(0f, MathF.Sin(t * 0.7f) * 28f, 0f);
+            screen.Render();
+
             double spent = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             updateMs = updateMs <= 0 ? spent : updateMs * 0.9 + spent * 0.1;
 
@@ -627,6 +663,10 @@ public static class Program
                 string text = $"{fps:0} FPS\n{updateMs:0.000} ms";
                 if (!string.Equals(perfText.Text.Value, text, StringComparison.Ordinal))
                     perfText.Text = text;
+
+                string screenLine = $"{fps:0} FPS";
+                if (!string.Equals(screenText.Text.Value, screenLine, StringComparison.Ordinal))
+                    screenText.Text = screenLine;
             }
         };
     }
