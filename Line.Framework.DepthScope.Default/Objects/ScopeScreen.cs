@@ -182,7 +182,9 @@ public sealed class ScopeScreen : ScopeObject
             return;
         inputEnabled = true;
 
-        root.PropagateRootInput(inputRoot);
+        // 内部 UI 控件（如 UIInput 的滚轮滚动）会用 IInputRoot.CursorPosition 判断指针在不在自己身上，
+        // 而那是屏幕 UI 空间的坐标；用适配根把 CursorPosition 换成「屏内指针 × 离屏分辨率」。
+        root.PropagateRootInput(inputRoot != null ? new ScopeScreenInputRoot(this, inputRoot) : null);
         Input.Manager.RegisterHandler(new ScopeScreenMouseHandler(Input, this));
         Input.Manager.RegisterHandler(new ScopeScreenTouchHandler(Input, this));
         Input.Manager.RegisterHandler(new ScopeScreenKeyboardHandler(Input, this));

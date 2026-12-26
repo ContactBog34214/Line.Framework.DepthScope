@@ -68,6 +68,8 @@ public sealed class ScopeScreenMouseHandler : ScopeMouseHandler
 
         if (handled && evt is MouseWheelEvent w)
         {
+            // 滚轮也要刷新屏上的指针状态（UI 控件可能用 PointerUV 对应的位置判断命中）
+            screen.SetPointer(true, LastHit.UV);
             Dispatch(
                 new MouseWheelEvent(null, TimeSpan.Zero, w.Delta, w.IsFlipped, ToUi(LastHit))
             );
