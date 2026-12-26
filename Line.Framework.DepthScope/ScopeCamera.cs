@@ -99,6 +99,33 @@ public sealed class ScopeCamera
             * Matrix4x4.CreateTranslation(position);
     }
 
+    /// <summary>
+    /// 世界坐标 → 视口像素坐标（左上原点、y 向下）。
+    /// <para>
+    /// 视口尺寸决定投影的宽高比，要和渲染该视口时传的像素尺寸一致。
+    /// 点在相机背后（裁剪 w ≤ 0）时返回 false。
+    /// </para>
+    /// </summary>
+    public bool TryProject(Vector2 viewportSize, Vector3 worldPosition, out Vector2 viewportPoint)
+    {
+        Matrix4x4 viewProjection = GetViewProjection(viewportSize);
+        Vector4 clip = Vector4.Transform(new Vector4(worldPosition, 1f), viewProjection);
+        if (clip.W <= 1e-5f)
+        {
+            viewportPoint = default;
+            return false;
+        }
+
+        float ndcX = clip.X / clip.W;
+        float ndcY = clip.Y / clip.W;
+
+        viewportPoint = new Vector2(
+            (ndcX * 0.5f + 0.5f) * viewportSize.X,
+            (0.5f - ndcY * 0.5f) * viewportSize.Y
+        );
+        return true;
+    }
+
     /// <summary>视图 × 投影矩阵（行向量约定：<c>v * ViewProjection</c>）。</summary>
     internal Matrix4x4 GetViewProjection(Vector2 viewportSize)
     {

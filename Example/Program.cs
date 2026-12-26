@@ -283,6 +283,36 @@ public static class Program
         };
         root.AddChild(chart);
 
+        // ---- 坐标轴标签（X / Y / Z）：按 gizmo 相机的投影把文字摆到轴尖附近 ----
+        const float GizmoSize = 110f;
+        var gizmoOrigin = new Vector2(16f, 16f);
+
+        UIText MakeAxisLabel(string name, string text, RgbaFloat color)
+        {
+            var label = new UIText(res)
+            {
+                Name = name,
+                FontId = mono,
+                FontSize = 20,
+                color = color,
+                XAlignment = Alignment.Left,
+                YAlignment = Alignment.Left,
+                Text = text,
+                Position = new Coord2(gizmoOrigin, Vector2.Zero),
+                Size = new Coord2(new Vector2(24f, 24f), Vector2.Zero),
+                TouchMode = TouchMode.None,
+            };
+            root.AddChild(label);
+            return label;
+        }
+
+        (UIText Label, Vector3 Tip)[] axisLabels =
+        [
+            (MakeAxisLabel("AxisLabelX", "X", new RgbaFloat(1f, 0.4f, 0.4f, 1f)), new Vector3(1.3f, 0f, 0f)),
+            (MakeAxisLabel("AxisLabelY", "Y", new RgbaFloat(0.45f, 1f, 0.5f, 1f)), new Vector3(0f, 1.3f, 0f)),
+            (MakeAxisLabel("AxisLabelZ", "Z", new RgbaFloat(0.5f, 0.7f, 1f, 1f)), new Vector3(0f, 0f, 1.3f)),
+        ];
+
         // ---- 自由相机输入：WASD 前后左右、Space 上升、Shift 下降、鼠标锁相对模式控制视角 ----
         // 视角只在视口拿到焦点时跟鼠标：点击 3D 视口 → 焦点落到 ScopeView →
         // viewMouse.LockCursor = true → 窗口进入相对鼠标模式（光标被锁）；按 Tab 清掉
@@ -412,6 +442,16 @@ public static class Program
 
             // 朝向指示器的相机：位置固定，只跟随主相机的旋转
             gizmoCamera.Rotation = camera.Rotation;
+
+            // 轴标签：把轴尖投影到 gizmo 视口里，再换算成根容器坐标摆过去
+            foreach (var (label, tip) in axisLabels)
+            {
+                if (!gizmoCamera.TryProject(new Vector2(GizmoSize, GizmoSize), tip, out Vector2 p))
+                    continue;
+                Vector2 pos = gizmoOrigin + p - new Vector2(8f, 10f);
+                if (label.Position.Value.Offset != pos)
+                    label.Position = new Coord2(pos, Vector2.Zero);
+            }
 
             float t = (float)clock.Elapsed.TotalSeconds;
             boxModel.Rotation = new Vector3(t * 25f, t * 40f, 0f);
