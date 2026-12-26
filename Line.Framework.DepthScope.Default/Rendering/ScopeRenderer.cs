@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using Line.Framework.Graphics;
 using Line.Framework.Types;
+using Line.Framework.UI;
 using Line.Framework.DepthScope.Scene;
 using Line.Framework.DepthScope.Materials;
 using Line.Framework.DepthScope.Graphics;
@@ -214,6 +215,11 @@ public sealed class ScopeRenderer : IDisposable
     /// <param name="pixelSize">视口像素尺寸（= 控件在屏幕上的最终像素大小）</param>
     /// <param name="resolution">超采样倍率：<c>&gt; 0</c> = 按该倍数渲染再降采样回 1×；其余按 1×。</param>
     /// <param name="rgss">是否使用 RGSS（旋转网格 4 点）降采样；可与任意正数倍率叠加。</param>
+    /// <param name="viewScale">View 的累积缩放（供 <see cref="ScopeBuildContext.Scale"/>）。</param>
+    /// <param name="viewContext">
+    /// 本次渲染该 Scope 的 View 的 UI 上下文（<c>ScopeView.Context</c>），
+    /// 供 Scope 未绑定 Context 时回退 —— 见 <see cref="ScopeBuildContext.ViewContext"/>。
+    /// </param>
     /// <returns>true = 本帧真的提交了一次渲染；false = 异步模式下因槽位未完成而跳过。</returns>
     public bool Submit(
         Scope scope,
@@ -221,7 +227,8 @@ public sealed class ScopeRenderer : IDisposable
         Vector2 pixelSize,
         float resolution,
         bool rgss = false,
-        float viewScale = 1f
+        float viewScale = 1f,
+        UIContext viewContext = null
     )
     {
         ArgumentNullException.ThrowIfNull(scope);
@@ -259,8 +266,8 @@ public sealed class ScopeRenderer : IDisposable
         }
 
         // ---- CPU 侧合并（本地顶点 → 世界空间，材质色/不透明度烘进顶点色） ----
-        // 传给对象的呈现上下文：View 的缩放 + View 实际渲染像素尺寸
-        composer.Compose(scope, camera, new ScopeBuildContext(viewScale, renderSize));
+        // 传给对象的呈现上下文：View 的缩放 + View 实际渲染像素尺寸 + 该 View 的 UI 上下文
+        composer.Compose(scope, camera, new ScopeBuildContext(viewScale, renderSize, viewContext));
         var arena = composer.Arena;
         LastVertexCount = arena.Count;
 

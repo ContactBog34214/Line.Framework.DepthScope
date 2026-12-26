@@ -1,6 +1,5 @@
 using System.Globalization;
 using Line.Framework.Default.UIWidgets;
-using Line.Framework.Resource;
 
 namespace Example;
 
@@ -12,8 +11,8 @@ public sealed class ScaleInput : UIInput
 {
     private readonly Action<float> apply;
 
-    public ScaleInput(ResourceManager manager, Action<float> apply)
-        : base(manager)
+    public ScaleInput(Action<float> apply)
+        : base()
     {
         this.apply = apply ?? throw new ArgumentNullException(nameof(apply));
     }

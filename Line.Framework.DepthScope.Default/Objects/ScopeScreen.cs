@@ -39,6 +39,7 @@ public sealed class ScopeScreen : ScopeObject
     private ScopeBuildContext context;
     private IRenderTarget target;
     private PixelFormat targetFormat;
+    private bool reportedNoContext;
 
     /// <param name="device">渲染线程所属设备（离屏目标在它上面创建）。</param>
     /// <param name="uiRenderer">UI 渲染器模块（用它的 Render(root, target) 画子树）。</param>
@@ -233,6 +234,26 @@ public sealed class ScopeScreen : ScopeObject
     /// <summary>把 UI 子树合成并渲染到离屏纹理。必须在渲染线程上调用。</summary>
     public void Render()
     {
+        // 本屏的有效上下文：Scope 绑定的优先；未绑定则用渲染本屏的 View 的 Context
+        // （ScopeView 在 Compose 时通过 ScopeBuildContext 传下来）。
+        //
+        // 两者都没有（典型：首帧，View 还没 Compose 过）时先不画：否则屏内控件会从空 Context
+        // 取能力，误报一次「缺少 IResourceProvider」；等上下文到位后下一帧自动恢复。
+        var uiContext = RootScope?.BoundContext ?? context.ViewContext;
+        if (RootScope != null && uiContext == null)
+        {
+            if (!reportedNoContext)
+            {
+                reportedNoContext = true;
+                Log.Debug(
+                    $"[ScopeScreen] '{Name}' has no usable context yet: bind one via Scope.BindContext(...) "
+                        + "or render the scope through a ScopeView. UI inside the screen is not rendered yet.",
+                    foldKey: "ScopeScreen.NoContext"
+                );
+            }
+            return;
+        }
+
         Vector2 resolution = ResolveResolution(out float layoutScale);
         LastResolution = resolution;
 
@@ -246,6 +267,11 @@ public sealed class ScopeScreen : ScopeObject
         // UI 子树按世界尺寸设计，用 Scale 把它放大到离屏分辨率：
         // 子控件的 Rect 与文字 RenderScale 都会跟着放大（文字按该倍率重新光栅化）。
         root.Scale = layoutScale;
+
+        // 内部 UI 根不在任何父 UI 树下（ParentContainer 为 null），看不到 3D 的上下文：
+        // 把上面解析到的 Context 设为它的回退，屏内控件就能从同一份 Context 取环境能力。
+        if (!ReferenceEquals(root.Context.Fallback, uiContext))
+            root.Context.Fallback = uiContext;
 
         bool layoutWasDirty = root.LayoutDirty;
 
