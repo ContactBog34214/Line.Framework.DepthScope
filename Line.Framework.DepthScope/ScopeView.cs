@@ -30,7 +30,7 @@ public sealed class ScopeView : UIContainer
 
     private Scope scope;
     private ScopeCamera camera;
-    private float resolutionScale = 1f;
+    private float resolutionScale;
     private bool continuous;
     private bool dirty = true;
 
@@ -87,15 +87,21 @@ public sealed class ScopeView : UIContainer
     }
 
     /// <summary>
-    /// 额外分辨率倍率（默认 1）：渲染目标按 <c>控件像素尺寸 × 本值</c> 分配。
-    /// 想要更清晰时调它，而不是改布局尺寸。
+    /// 抗锯齿 / 超采样设置：
+    /// <list type="bullet">
+    /// <item><b>负数（约定写 <c>-1</c>）</b>：RGSS —— 以 2× 分辨率渲染，
+    ///       降采样时按旋转网格取 4 个样本（等效 4× 旋转网格超采样）；</item>
+    /// <item><b><c>0</c>（默认）</b>：不启用，1× 渲染；</item>
+    /// <item><b>正数（如 0.5、1、2、3、4…）</b>：按该倍数渲染再降采样回 1×。
+    ///       渲染分辨率取「较长边 × 倍数（向上取整）」，另一边按原宽高比（向上取整）。</item>
+    /// </list>
     /// </summary>
     public float ResolutionScale
     {
         get => resolutionScale;
         set
         {
-            float v = Math.Clamp(value, 0.25f, 4f);
+            float v = value < 0f ? -1f : value == 0f ? 0f : Math.Clamp(value, 0.05f, 8f);
             if (resolutionScale == v)
                 return;
             resolutionScale = v;
@@ -208,11 +214,8 @@ public sealed class ScopeView : UIContainer
     private void Render(Vector2 pixelSize)
     {
         var cam = ActiveCamera;
-        Vector2 viewSize = new(
-            MathF.Max(pixelSize.X * resolutionScale, 1f),
-            MathF.Max(pixelSize.Y * resolutionScale, 1f)
-        );
-        renderer.Submit(scope, cam, viewSize);
+        // 渲染分辨率 / 降采样方式都由 resolutionScale 决定，在 ScopeRenderer 里算
+        renderer.Submit(scope, cam, pixelSize, resolutionScale);
 
         lastScopeVersion = scope.Version;
         lastCameraVersion = cam.Version;

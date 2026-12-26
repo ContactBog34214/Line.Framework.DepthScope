@@ -196,6 +196,7 @@ public static class Program
             Position = new Coord2(Vector2.Zero, Vector2.Zero),
             Size = new Coord2(Vector2.Zero, Vector2.One),
             TouchMode = TouchMode.All,
+            ResolutionScale = -1f, // -1 = RGSS（2× 渲染 + 旋转网格 4 点降采样）；0 = 关；正数 = 倍数
         };
         root.AddChild(view);
 

@@ -13,8 +13,10 @@ namespace Line.Framework.DepthScope;
 /// <list type="number">
 /// <item>3D pass：清成透明黑 + 深度 1，先画不透明段（写深度、覆盖混合），
 ///       再画透明段（不写深度、预乘 alpha 混合、对象间从远到近）。</item>
-/// <item>预乘还原 pass：把场景纹理的预乘结果转回直通 alpha
-///       （UI 主 pass 是 <c>SrcAlpha</c> 直通混合，拿到预乘纹理会被乘两次而发暗）。</item>
+/// <item>预乘还原 / 降采样 pass：把场景纹理的预乘结果转回直通 alpha
+///       （UI 主 pass 是 <c>SrcAlpha</c> 直通混合，拿到预乘纹理会被乘两次而发暗）。
+///       开了 RGSS 或超采样倍数时，同一遍里把 N× 的渲染分辨率降采样回 1×：
+///       RGSS = 2× 渲染 + 旋转网格 4 点；正数倍率 = 单点双线性降采样。</item>
 /// <item>把还原后的纹理交给 UI 当 quad 采样。</item>
 /// </list>
 /// </para>
@@ -34,10 +36,15 @@ public sealed class ScopeRenderer : IDisposable
 
     private const int SlotCountLimit = 2;
 
+    /// <summary>降采样 / 还原 pass 的 UBO：vec4 UvScaleAndStep + vec4 Params。</summary>
+    private const int ResolveUniformBytes = 32;
+
     private readonly IGraphicsDevice device;
     private readonly IResourceLayout quadLayout;
     private readonly IResourceLayout frameLayout;
     private readonly IResourceLayout sampleLayout;
+    private readonly IResourceLayout resolveLayout;
+    private IResourceLayout resolveShaderHintLayout;
     private readonly int bufferCount;
     private readonly bool immediateMode;
 
@@ -60,14 +67,18 @@ public sealed class ScopeRenderer : IDisposable
     // ---- 槽位 ----
     private sealed class Slot
     {
-        public uint Width;
-        public uint Height;
-        public IRenderTarget SceneTarget; // 颜色 + 深度
-        public IRenderTarget StraightTarget; // 直通 alpha 结果
-        public IResourceSet SceneSampleSet; // 还原 pass 采样场景纹理
+        public uint SceneWidth;
+        public uint SceneHeight;
+        public uint StraightWidth;
+        public uint StraightHeight;
+        public IRenderTarget SceneTarget; // 颜色 + 深度（渲染分辨率）
+        public IRenderTarget StraightTarget; // 直通 alpha 结果（1× 像素尺寸）
+        public IResourceSet SceneSampleSet; // 还原 / 降采样 pass 采样场景纹理
         public IResourceSet StraightSampleSet; // UI quad 采样直通纹理
         public IDeviceBuffer FrameBuffer;
         public IResourceSet FrameSet;
+        public IDeviceBuffer ResolveBuffer;
+        public IResourceSet ResolveSet;
         public IDeviceBuffer VertexBuffer;
         public IGraphicsFence Fence;
         public Vector2 UvMax;
@@ -144,6 +155,22 @@ public sealed class ScopeRenderer : IDisposable
                 ],
             }
         );
+
+        resolveLayout = factory.CreateResourceLayout(
+            new ResourceLayoutCreateInfo
+            {
+                Elements =
+                [
+                    new()
+                    {
+                        Name = "Resolve",
+                        Kind = ResourceKind.UniformBuffer,
+                        Stages = ShaderStage.Fragment,
+                        SizeInBytes = ResolveUniformBytes,
+                    },
+                ],
+            }
+        );
     }
 
     #region 对外呈现状态
@@ -184,18 +211,28 @@ public sealed class ScopeRenderer : IDisposable
     /// <param name="scope">场景根</param>
     /// <param name="camera">相机</param>
     /// <param name="pixelSize">视口像素尺寸（= 控件在屏幕上的最终像素大小）</param>
-    public void Submit(Scope scope, ScopeCamera camera, Vector2 pixelSize)
+    /// <param name="resolution">
+    /// 抗锯齿 / 超采样设置：<c>&lt; 0</c> = RGSS（2× 渲染 + 旋转网格 4 点降采样）；
+    /// <c>0</c> = 不启用（1× 渲染）；<c>&gt; 0</c> = 按该倍数渲染再降采样回 1×。
+    /// </param>
+    public void Submit(Scope scope, ScopeCamera camera, Vector2 pixelSize, float resolution)
     {
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentNullException.ThrowIfNull(camera);
 
-        float viewW = MathF.Max(pixelSize.X, 1f);
-        float viewH = MathF.Max(pixelSize.Y, 1f);
+        float outW = MathF.Max(pixelSize.X, 1f);
+        float outH = MathF.Max(pixelSize.Y, 1f);
+
+        bool rgss = resolution < 0f;
+        float factor = resolution > 0f ? resolution : (rgss ? 2f : 1f);
+        Vector2 renderSize = ComputeRenderSize(new Vector2(outW, outH), factor);
 
         // 目标尺寸按 64 像素一档量化：缩放动画不会每帧换纹理。
-        uint targetW = Quantize(viewW);
-        uint targetH = Quantize(viewH);
-        EnsureSlots(targetW, targetH);
+        uint sceneW = Quantize(renderSize.X);
+        uint sceneH = Quantize(renderSize.Y);
+        uint straightW = Quantize(outW);
+        uint straightH = Quantize(outH);
+        EnsureSlots(sceneW, sceneH, straightW, straightH);
 
         var slot = slots[writeIndex];
 
@@ -220,8 +257,9 @@ public sealed class ScopeRenderer : IDisposable
             slot.VertexBuffer.Update(0, MemoryMarshal.AsBytes(arena.Span));
         }
 
-        // ---- 更新帧 UBO ----
-        UpdateFrameUniform(slot, scope, camera, viewW, viewH);
+        // ---- 更新 UBO ----
+        UpdateFrameUniform(slot, scope, camera, renderSize.X, renderSize.Y);
+        UpdateResolveUniform(slot, renderSize, new Vector2(outW, outH), rgss);
 
         // ---- 录制 ----
         commandList ??= device.ResourceFactory.CreateCommandList("ScopeRenderer");
@@ -232,7 +270,7 @@ public sealed class ScopeRenderer : IDisposable
 
         using (commandList.Record())
         {
-            // 1) 3D pass → 场景目标（颜色 + 深度）
+            // 1) 3D pass → 场景目标（颜色 + 深度），视口 = 渲染分辨率（可能是 2× / N×）
             commandList.SetRenderTarget(slot.SceneTarget);
             commandList.ClearColorTarget(0, new RgbaFloat(0f, 0f, 0f, 0f));
             commandList.ClearDepthTarget(1f);
@@ -240,7 +278,7 @@ public sealed class ScopeRenderer : IDisposable
             if (opaqueTriCount > 0)
             {
                 commandList.SetPipeline(opaquePipeline);
-                commandList.SetViewport(0f, 0f, viewW, viewH);
+                commandList.SetViewport(0f, 0f, renderSize.X, renderSize.Y);
                 commandList.SetGraphicsResourceSet(0, slot.FrameSet);
                 commandList.SetVertexBuffer(0, slot.VertexBuffer);
                 commandList.Draw((uint)opaqueTriCount, 1, 0, 0);
@@ -249,18 +287,20 @@ public sealed class ScopeRenderer : IDisposable
             if (transparentTriCount > 0)
             {
                 commandList.SetPipeline(transparentPipeline);
-                commandList.SetViewport(0f, 0f, viewW, viewH);
+                commandList.SetViewport(0f, 0f, renderSize.X, renderSize.Y);
                 commandList.SetGraphicsResourceSet(0, slot.FrameSet);
                 commandList.SetVertexBuffer(0, slot.VertexBuffer);
                 commandList.Draw((uint)transparentTriCount, 1, (uint)opaqueCount, 0);
             }
 
-            // 2) 预乘还原 pass → 直通 alpha 目标
+            // 2) 还原 / 降采样 pass → 1× 的直通 alpha 目标
+            //    （RGSS 时同一遍里做旋转网格 4 点降采样）
             commandList.SetRenderTarget(slot.StraightTarget);
             commandList.ClearColorTarget(0, new RgbaFloat(0f, 0f, 0f, 0f));
             commandList.SetPipeline(unpremultiplyPipeline);
-            commandList.SetViewport(0f, 0f, targetW, targetH);
+            commandList.SetViewport(0f, 0f, outW, outH);
             commandList.SetGraphicsResourceSet(0, slot.SceneSampleSet);
+            commandList.SetGraphicsResourceSet(1, slot.ResolveSet);
             commandList.SetVertexBuffer(0, fullscreenQuadBuffer);
             commandList.Draw(6, 1, 0, 0);
         }
@@ -274,8 +314,8 @@ public sealed class ScopeRenderer : IDisposable
         slot.Fence = fence;
 
         slot.UvMax = new Vector2(
-            MathF.Min(viewW / targetW, 1f),
-            MathF.Min(viewH / targetH, 1f)
+            MathF.Min(outW / straightW, 1f),
+            MathF.Min(outH / straightH, 1f)
         );
 
         // ---- 推进槽位 ----
@@ -289,6 +329,46 @@ public sealed class ScopeRenderer : IDisposable
         }
         writeIndex = (writeIndex + 1) % slots.Length;
         LastFrameRendered = true;
+    }
+
+    /// <summary>
+    /// 超采样渲染尺寸：以较长边为准乘倍数（向上取整），另一边按原宽高比（向上取整）。
+    /// </summary>
+    private static Vector2 ComputeRenderSize(Vector2 pixelSize, float factor)
+    {
+        float w = MathF.Max(pixelSize.X, 1f);
+        float h = MathF.Max(pixelSize.Y, 1f);
+        float f = MathF.Max(factor, 0.01f);
+
+        if (w >= h)
+        {
+            float rw = MathF.Max(1f, MathF.Ceiling(w * f));
+            float rh = MathF.Max(1f, MathF.Ceiling(rw * (h / w)));
+            return new Vector2(rw, rh);
+        }
+
+        float rh2 = MathF.Max(1f, MathF.Ceiling(h * f));
+        float rw2 = MathF.Max(1f, MathF.Ceiling(rh2 * (w / h)));
+        return new Vector2(rw2, rh2);
+    }
+
+    /// <summary>降采样 / 还原 pass 的参数：输出 uv → 场景纹理 uv 的缩放、每输出像素的步长、RGSS 开关。</summary>
+    private void UpdateResolveUniform(Slot slot, Vector2 renderSize, Vector2 outSize, bool rgss)
+    {
+        float uvScaleX = renderSize.X / slot.SceneWidth;
+        float uvScaleY = renderSize.Y / slot.SceneHeight;
+        // 一个输出像素在场景纹理 uv 里的步长（RGSS 的偏移以“输出像素”为单位）
+        float stepX = renderSize.X / outSize.X / slot.SceneWidth;
+        float stepY = renderSize.Y / outSize.Y / slot.SceneHeight;
+
+        Span<float> data = stackalloc float[ResolveUniformBytes / 4];
+        data[0] = uvScaleX;
+        data[1] = uvScaleY;
+        data[2] = stepX;
+        data[3] = stepY;
+        data[4] = rgss ? 1f : 0f;
+
+        slot.ResolveBuffer.Update(0, MemoryMarshal.AsBytes(data));
     }
 
     #endregion
@@ -417,9 +497,15 @@ public sealed class ScopeRenderer : IDisposable
 
     private int EffectiveSlotCount => immediateMode ? 1 : bufferCount;
 
-    private void EnsureSlots(uint width, uint height)
+    private void EnsureSlots(uint sceneW, uint sceneH, uint straightW, uint straightH)
     {
-        if (slots.Length > 0 && slots[0].Width == width && slots[0].Height == height)
+        if (
+            slots.Length > 0
+            && slots[0].SceneWidth == sceneW
+            && slots[0].SceneHeight == sceneH
+            && slots[0].StraightWidth == straightW
+            && slots[0].StraightHeight == straightH
+        )
             return;
 
         ReleaseSlots();
@@ -427,7 +513,7 @@ public sealed class ScopeRenderer : IDisposable
         int count = EffectiveSlotCount;
         slots = new Slot[count];
         for (int i = 0; i < count; i++)
-            slots[i] = CreateSlot(width, height);
+            slots[i] = CreateSlot(sceneW, sceneH, straightW, straightH);
 
         EnsurePipelines(slots[0]);
 
@@ -436,7 +522,7 @@ public sealed class ScopeRenderer : IDisposable
         presentedIndex = -1;
     }
 
-    private Slot CreateSlot(uint width, uint height)
+    private Slot CreateSlot(uint sceneW, uint sceneH, uint straightW, uint straightH)
     {
         var factory = device.ResourceFactory;
 
@@ -453,8 +539,8 @@ public sealed class ScopeRenderer : IDisposable
         var sceneTarget = factory.CreateRenderTarget(
             new RenderTargetCreateInfo
             {
-                Width = width,
-                Height = height,
+                Width = sceneW,
+                Height = sceneH,
                 ColorFormats = [PixelFormat.R8G8B8A8UNorm],
                 DepthFormat = depthFormat,
             }
@@ -463,8 +549,8 @@ public sealed class ScopeRenderer : IDisposable
         var straightTarget = factory.CreateRenderTarget(
             new RenderTargetCreateInfo
             {
-                Width = width,
-                Height = height,
+                Width = straightW,
+                Height = straightH,
                 ColorFormats = [PixelFormat.R8G8B8A8UNorm],
             }
         );
@@ -477,10 +563,20 @@ public sealed class ScopeRenderer : IDisposable
             }
         );
 
+        var resolveBuffer = factory.CreateBuffer(
+            new BufferCreateInfo
+            {
+                SizeInBytes = ResolveUniformBytes,
+                Usage = BufferUsage.Uniform | BufferUsage.Dynamic,
+            }
+        );
+
         return new Slot
         {
-            Width = width,
-            Height = height,
+            SceneWidth = sceneW,
+            SceneHeight = sceneH,
+            StraightWidth = straightW,
+            StraightHeight = straightH,
             SceneTarget = sceneTarget,
             StraightTarget = straightTarget,
             SceneSampleSet = factory.CreateResourceSet(
@@ -503,6 +599,14 @@ public sealed class ScopeRenderer : IDisposable
                 {
                     Layout = frameLayout,
                     Bindings = [ResourceBinding.FromBuffer(frameBuffer)],
+                }
+            ),
+            ResolveBuffer = resolveBuffer,
+            ResolveSet = factory.CreateResourceSet(
+                new ResourceSetCreateInfo
+                {
+                    Layout = resolveLayout,
+                    Bindings = [ResourceBinding.FromBuffer(resolveBuffer)],
                 }
             ),
         };
@@ -541,13 +645,35 @@ public sealed class ScopeRenderer : IDisposable
                 EntryPoint = "main",
             }
         );
+        // SDL3 只在创建着色器时统计资源数量：给一份合并提示（sampler + UBO）
+        resolveShaderHintLayout = factory.CreateResourceLayout(
+            new ResourceLayoutCreateInfo
+            {
+                Elements =
+                [
+                    new()
+                    {
+                        Name = "Texture",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "Resolve",
+                        Kind = ResourceKind.UniformBuffer,
+                        Stages = ShaderStage.Fragment,
+                        SizeInBytes = ResolveUniformBytes,
+                    },
+                ],
+            }
+        );
         fullscreenFragmentShader = factory.CreateShader(
             new ShaderCreateInfo
             {
                 Stage = ShaderStage.Fragment,
                 Bytes = Encoding.UTF8.GetBytes(FullscreenFragmentCode),
                 EntryPoint = "main",
-                ResourceLayout = sampleLayout,
+                ResourceLayout = resolveShaderHintLayout,
             }
         );
 
@@ -674,7 +800,7 @@ public sealed class ScopeRenderer : IDisposable
             new PipelineCreateInfo
             {
                 Mode = unpremultiplyDescription,
-                ResourceLayouts = [sampleLayout],
+                ResourceLayouts = [sampleLayout, resolveLayout],
             }
         );
 
@@ -771,6 +897,8 @@ public sealed class ScopeRenderer : IDisposable
 
             Release(slot.FrameSet);
             Release(slot.FrameBuffer);
+            Release(slot.ResolveSet);
+            Release(slot.ResolveBuffer);
             Release(slot.SceneSampleSet);
             Release(slot.StraightSampleSet);
             Release(slot.SceneTarget);
@@ -817,6 +945,8 @@ public sealed class ScopeRenderer : IDisposable
         Release(meshFragmentShader);
         Release(meshVertexShader);
         Release(sampleLayout);
+        Release(resolveLayout);
+        Release(resolveShaderHintLayout);
         Release(frameLayout);
 
         fullscreenQuadBuffer = null;
@@ -911,13 +1041,38 @@ layout(location = 0) out vec4 fsout_Color;
 
 layout(set = 0, binding = 0) uniform sampler2D _texture;
 
+layout(set = 1, binding = 0, std140) uniform Resolve
+{
+    vec4 UvScaleAndStep; // xy = 输出 uv → 场景纹理 uv 的缩放，zw = 一个输出像素在场景纹理 uv 里的步长
+    vec4 Params;         // x = 模式（0 = 单点，1 = RGSS 4 点）
+};
+
+// 预乘 → 直通：UI 主 pass 是 SrcAlpha 直通混合，拿到预乘纹理会被乘两次而发暗。
+vec4 Unpremultiply(vec4 s)
+{
+    float a = s.a;
+    vec3 rgb = a > 0.0001 ? s.rgb / a : vec3(0.0);
+    return vec4(rgb, a);
+}
+
 void main()
 {
-    vec4 s = texture(_texture, fsin_UV);
-    float a = s.a;
-    // 预乘 → 直通：UI 主 pass 是 SrcAlpha 直通混合，拿到预乘纹理会被乘两次而发暗。
-    vec3 rgb = a > 0.0001 ? s.rgb / a : vec3(0.0);
-    fsout_Color = vec4(rgb, a);
+    vec2 uv = fsin_UV * UvScaleAndStep.xy;
+
+    if (Params.x < 0.5)
+    {
+        fsout_Color = Unpremultiply(texture(_texture, uv));
+        return;
+    }
+
+    // RGSS：旋转网格 4 样本。偏移以「输出像素」为单位，乘步长换算到场景纹理 uv。
+    // 先在预乘空间求平均（alpha 加权正确），最后再还原成直通 alpha。
+    vec2 step = UvScaleAndStep.zw;
+    vec4 sum = texture(_texture, uv + vec2( 0.375,  0.125) * step);
+    sum += texture(_texture, uv + vec2(-0.125,  0.375) * step);
+    sum += texture(_texture, uv + vec2(-0.375, -0.125) * step);
+    sum += texture(_texture, uv + vec2( 0.125, -0.375) * step);
+    fsout_Color = Unpremultiply(sum * 0.25);
 }";
 
     #endregion
