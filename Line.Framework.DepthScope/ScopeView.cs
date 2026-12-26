@@ -1,0 +1,288 @@
+using System.Numerics;
+using Line.Framework.Graphics;
+using Line.Framework.Types;
+using Line.Framework.UI;
+
+namespace Line.Framework.DepthScope;
+
+/// <summary>
+/// 3D 视口控件：把一个 <see cref="Scope"/> 从相机看的样子渲染到离屏纹理，
+/// 再当成一个 quad 合成回 UI。
+/// <para>
+/// <b>缩放</b>：<c>CanScale</c> 为 true（继承自 <see cref="UIContainer"/>），
+/// 也就是「按缩放重画」—— 渲染目标按最终像素尺寸分配，放大了依然清晰；
+/// 相机的 aspect 取同一个尺寸的宽高比，Scope 内部坐标完全不受缩放影响。
+/// 目标尺寸按 64 像素一档量化，缩放动画不会逐帧重建纹理。
+/// </para>
+/// <para>
+/// <b>透明</b>：画面背景是透明的（清成透明黑），需要实底时自己在下面垫一个
+/// <c>UIBox</c> 之类的控件。
+/// </para>
+/// <para>
+/// <b>重渲时机</b>：Scope / 相机的版本号或尺寸变了才重渲；
+/// <see cref="Continuous"/> 打开时每帧都重渲（外部动画驱动用）。
+/// </para>
+/// </summary>
+public sealed class ScopeView : UIContainer
+{
+    private readonly ScopeRenderer renderer;
+    private readonly VertexClipper quadClipper = new();
+
+    private Scope scope;
+    private ScopeCamera camera;
+    private float resolutionScale = 1f;
+    private bool continuous;
+    private bool dirty = true;
+
+    // ---- 脏判定 ----
+    private long lastScopeVersion = -1;
+    private long lastCameraVersion = -1;
+    private Vector2 lastPixelSize = new(float.NaN, float.NaN);
+    private float lastResolutionScale = float.NaN;
+
+    /// <param name="device">渲染线程所属设备。</param>
+    /// <param name="quadLayout">UI 主渲染器采样纹理用的资源布局（合成 quad 用）。</param>
+    /// <param name="scope">要呈现的 3D 空间。</param>
+    /// <param name="camera">相机；null = 使用 <see cref="Scope.Camera"/>。</param>
+    /// <param name="bufferCount">离屏槽位数（最低 1，默认 2）。</param>
+    /// <param name="immediateMode">即时模式：渲染完当帧就呈现（忽略双缓冲的延迟）。</param>
+    public ScopeView(
+        IGraphicsDevice device,
+        IResourceLayout quadLayout,
+        Scope scope = null,
+        ScopeCamera camera = null,
+        int bufferCount = 2,
+        bool immediateMode = false
+    )
+    {
+        renderer = new ScopeRenderer(device, quadLayout, bufferCount, immediateMode);
+        this.scope = scope;
+        this.camera = camera;
+    }
+
+    /// <summary>要呈现的 3D 空间。</summary>
+    public Scope Scope
+    {
+        get => scope;
+        set
+        {
+            if (ReferenceEquals(scope, value))
+                return;
+            scope = value;
+            dirty = true;
+        }
+    }
+
+    /// <summary>相机；<c>null</c> 表示使用 <see cref="DepthScope.Scope.Camera"/>。</summary>
+    public ScopeCamera Camera
+    {
+        get => camera;
+        set
+        {
+            if (ReferenceEquals(camera, value))
+                return;
+            camera = value;
+            dirty = true;
+        }
+    }
+
+    /// <summary>
+    /// 额外分辨率倍率（默认 1）：渲染目标按 <c>控件像素尺寸 × 本值</c> 分配。
+    /// 想要更清晰时调它，而不是改布局尺寸。
+    /// </summary>
+    public float ResolutionScale
+    {
+        get => resolutionScale;
+        set
+        {
+            float v = Math.Clamp(value, 0.25f, 4f);
+            if (resolutionScale == v)
+                return;
+            resolutionScale = v;
+            dirty = true;
+        }
+    }
+
+    /// <summary>连续重渲：每帧都重新渲染（默认 false = 只在内容/相机/尺寸变化时重渲）。</summary>
+    public bool Continuous
+    {
+        get => continuous;
+        set => continuous = value;
+    }
+
+    /// <summary>上一帧 Compose 是否真的触发了重渲（诊断用）。</summary>
+    public bool LastFrameRendered { get; private set; }
+
+    /// <summary>上一帧提交的顶点数（诊断用）。</summary>
+    public int LastVertexCount => renderer.LastVertexCount;
+
+    private ScopeCamera ActiveCamera => camera ?? scope?.Camera;
+
+    /// <inheritdoc/>
+    public override (int start, int count) Compose(
+        IArenaWriter arena,
+        in Matrix3x2 transform,
+        Vector2 size,
+        float opacity,
+        int frame,
+        float inheritedScale = 1f,
+        UIClipRegion inheritedClip = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(arena);
+
+        int start = arena.Mark();
+        try
+        {
+            if (!Visible.Value)
+            {
+                arena.Rewind(start);
+                return (start, 0);
+            }
+
+            // 本层内容在屏幕上的实际大小 = 布局尺寸 × 累积缩放（布局尺寸本身未缩放）。
+            float scale = inheritedScale * EffectiveScale;
+            Vector2 pixelSize = size * scale;
+
+            // 先让上一帧的成品上屏，再决定本帧要不要渲新的。
+            renderer.PromotePresentation();
+
+            if (inheritedClip.IsEmpty)
+            {
+                // 完全在祖级裁剪区外：没有可见内容，保持已有材质不动。
+                LastFrameRendered = false;
+            }
+            else if (NeedsRefresh(pixelSize))
+            {
+                LastFrameRendered = true;
+                Render(pixelSize);
+            }
+            else
+            {
+                LastFrameRendered = false;
+            }
+
+            // 组透明度只在合成时乘一次：3D 画面内部按原始透明度渲染。
+            float groupOpacity = Math.Clamp(
+                opacity * Math.Clamp(Opacity.Value, 0f, 1f),
+                0f,
+                1f
+            );
+
+            WriteQuad(arena, transform, pixelSize, groupOpacity, inheritedClip);
+        }
+        catch (Exception ex)
+        {
+            arena.Rewind(start);
+            Log.Error($"[DepthScope] ScopeView '{Name ?? GetType().Name}' compose failed: {ex}");
+        }
+
+        return (start, arena.Count - start);
+    }
+
+    private bool NeedsRefresh(Vector2 pixelSize)
+    {
+        if (scope == null)
+            return false;
+
+        var cam = ActiveCamera;
+        if (cam == null)
+            return false;
+
+        if (continuous || dirty)
+            return true;
+        if (lastPixelSize != pixelSize)
+            return true;
+        if (lastResolutionScale != resolutionScale)
+            return true;
+        if (lastScopeVersion != scope.Version)
+            return true;
+        if (lastCameraVersion != cam.Version)
+            return true;
+        if (renderer.PresentedTextureSet == null)
+            return true;
+
+        return false;
+    }
+
+    private void Render(Vector2 pixelSize)
+    {
+        var cam = ActiveCamera;
+        Vector2 viewSize = new(
+            MathF.Max(pixelSize.X * resolutionScale, 1f),
+            MathF.Max(pixelSize.Y * resolutionScale, 1f)
+        );
+        renderer.Submit(scope, cam, viewSize);
+
+        lastScopeVersion = scope.Version;
+        lastCameraVersion = cam.Version;
+        lastPixelSize = pixelSize;
+        lastResolutionScale = resolutionScale;
+        dirty = false;
+    }
+
+    private void WriteQuad(
+        IArenaWriter arena,
+        in Matrix3x2 transform,
+        Vector2 pixelSize,
+        float opacity,
+        in UIClipRegion inheritedClip
+    )
+    {
+        var textureSet = renderer.PresentedTextureSet;
+        if (textureSet == null || opacity <= 0f || pixelSize.X <= 0f || pixelSize.Y <= 0f)
+            return;
+
+        var color = new RgbaFloat(1f, 1f, 1f, opacity);
+
+        // 渲染目标尺寸是量化过的，内容只画在左上角的有效区域里，UV 上限是两者之比。
+        Vector2 uvMax = renderer.PresentedUvMax;
+
+        // 离屏目标里画面顶部对应纹理 v=0（NDC y=+1），采样时不需要 V 翻转。
+        var topLeft = new Vertex(
+            Vector2.Transform(Vector2.Zero, transform),
+            color,
+            new Vector2(0f, 0f),
+            textureSet
+        );
+        var topRight = new Vertex(
+            Vector2.Transform(new Vector2(pixelSize.X, 0f), transform),
+            color,
+            new Vector2(uvMax.X, 0f),
+            textureSet
+        );
+        var bottomLeft = new Vertex(
+            Vector2.Transform(new Vector2(0f, pixelSize.Y), transform),
+            color,
+            new Vector2(0f, uvMax.Y),
+            textureSet
+        );
+        var bottomRight = new Vertex(
+            Vector2.Transform(pixelSize, transform),
+            color,
+            new Vector2(uvMax.X, uvMax.Y),
+            textureSet
+        );
+
+        // 祖级裁剪：quad 是离屏视口的唯一输出，必须在屏幕空间做几何裁剪。
+        if (!inheritedClip.HasClip)
+        {
+            arena.Quad(topLeft, topRight, bottomLeft, bottomRight);
+            return;
+        }
+
+        if (inheritedClip.IsEmpty)
+            return;
+
+        var clipPolygon = inheritedClip.Points;
+        quadClipper.ClipAndEmit(clipPolygon, topLeft, topRight, bottomLeft, arena);
+        quadClipper.ClipAndEmit(clipPolygon, topRight, bottomLeft, bottomRight, arena);
+    }
+
+    /// <inheritdoc/>
+    public override void Dispose()
+    {
+        renderer.Dispose();
+        base.Dispose();
+    }
+}

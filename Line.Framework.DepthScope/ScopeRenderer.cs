@@ -1,0 +1,912 @@
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Text;
+using Line.Framework.Graphics;
+using Line.Framework.Types;
+
+namespace Line.Framework.DepthScope;
+
+/// <summary>
+/// 把一棵 <see cref="Scope"/> 画成一张纹理（供 <see cref="ScopeView"/> 贴回 UI）。
+/// <para>
+/// <b>一帧分三段</b>：
+/// <list type="number">
+/// <item>3D pass：清成透明黑 + 深度 1，先画不透明段（写深度、覆盖混合），
+///       再画透明段（不写深度、预乘 alpha 混合、对象间从远到近）。</item>
+/// <item>预乘还原 pass：把场景纹理的预乘结果转回直通 alpha
+///       （UI 主 pass 是 <c>SrcAlpha</c> 直通混合，拿到预乘纹理会被乘两次而发暗）。</item>
+/// <item>把还原后的纹理交给 UI 当 quad 采样。</item>
+/// </list>
+/// </para>
+/// <para>
+/// <b>交换槽位</b>：与 <c>ShaderContainer</c> 同一套思路 —— 双槽轮转 + fence，
+/// 新结果下一帧才上屏，本帧继续呈现已完成的旧纹理。
+/// </para>
+/// <para>
+/// <b>线程</b>：GPU 资源在渲染线程（调用 <see cref="Submit"/> 的那条线程）上惰性创建，
+/// 构造时传入的设备必须属于那条线程。
+/// </para>
+/// </summary>
+public sealed class ScopeRenderer : IDisposable
+{
+    /// <summary>UBO 大小：mat4 ViewProj(64) + vec4 光照方向(12)+环境光(4)。</summary>
+    private const int FrameUniformBytes = 80;
+
+    private const int SlotCountLimit = 2;
+
+    private readonly IGraphicsDevice device;
+    private readonly IResourceLayout quadLayout;
+    private readonly IResourceLayout frameLayout;
+    private readonly IResourceLayout sampleLayout;
+    private readonly int bufferCount;
+    private readonly bool immediateMode;
+
+    private readonly ScopeVertexSink opaqueVertices = new();
+    private readonly ScopeVertexSink transparentVertices = new();
+    private readonly List<TransparentBlock> transparentBlocks = [];
+    private readonly ScopeVertexSink arena = new();
+
+    // ---- 共享 GPU 资源（首次 Submit 时创建） ----
+    private IShader meshVertexShader;
+    private IShader meshFragmentShader;
+    private IShader fullscreenVertexShader;
+    private IShader fullscreenFragmentShader;
+    private IPipeline opaquePipeline;
+    private IPipeline transparentPipeline;
+    private IPipeline unpremultiplyPipeline;
+    private IDeviceBuffer fullscreenQuadBuffer;
+    private ICommandList commandList;
+
+    // ---- 槽位 ----
+    private sealed class Slot
+    {
+        public uint Width;
+        public uint Height;
+        public IRenderTarget SceneTarget; // 颜色 + 深度
+        public IRenderTarget StraightTarget; // 直通 alpha 结果
+        public IResourceSet SceneSampleSet; // 还原 pass 采样场景纹理
+        public IResourceSet StraightSampleSet; // UI quad 采样直通纹理
+        public IDeviceBuffer FrameBuffer;
+        public IResourceSet FrameSet;
+        public IDeviceBuffer VertexBuffer;
+        public IGraphicsFence Fence;
+        public Vector2 UvMax;
+    }
+
+    private Slot[] slots = [];
+    private int writeIndex;
+    private int pendingIndex = -1;
+    private int presentedIndex = -1;
+
+    private struct TransparentBlock
+    {
+        public int Start;
+        public int Count;
+        public float DepthSquared;
+    }
+
+    private static readonly RgbaFloat White = new(1f, 1f, 1f, 1f);
+
+    /// <summary>兜底材质：白色不透明。</summary>
+    private static readonly ScopeMaterial FallbackMaterial = new();
+
+    /// <summary>本次提交实际写入的顶点数（诊断用）。</summary>
+    public int LastVertexCount { get; private set; }
+
+    /// <summary>本次提交是否真的绘制了内容（诊断用）。</summary>
+    public bool LastFrameRendered { get; private set; }
+
+    /// <param name="device">渲染线程所属设备。</param>
+    /// <param name="quadLayout">UI 主渲染器采样纹理用的资源布局（合成 quad 用）。</param>
+    /// <param name="bufferCount">离屏槽位数（最低 1，默认 2）。</param>
+    /// <param name="immediateMode">即时模式：渲染完当帧就呈现（忽略双缓冲的延迟）。</param>
+    public ScopeRenderer(
+        IGraphicsDevice device,
+        IResourceLayout quadLayout,
+        int bufferCount = SlotCountLimit,
+        bool immediateMode = false
+    )
+    {
+        this.device = device ?? throw new ArgumentNullException(nameof(device));
+        this.quadLayout = quadLayout ?? throw new ArgumentNullException(nameof(quadLayout));
+        this.bufferCount = Math.Clamp(bufferCount, 1, SlotCountLimit);
+        this.immediateMode = immediateMode;
+
+        var factory = device.ResourceFactory;
+
+        frameLayout = factory.CreateResourceLayout(
+            new ResourceLayoutCreateInfo
+            {
+                Elements =
+                [
+                    new()
+                    {
+                        Name = "Frame",
+                        Kind = ResourceKind.UniformBuffer,
+                        Stages = ShaderStage.Vertex | ShaderStage.Fragment,
+                        SizeInBytes = FrameUniformBytes,
+                    },
+                ],
+            }
+        );
+
+        sampleLayout = factory.CreateResourceLayout(
+            new ResourceLayoutCreateInfo
+            {
+                Elements =
+                [
+                    new()
+                    {
+                        Name = "Texture",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                ],
+            }
+        );
+    }
+
+    #region 对外呈现状态
+
+    /// <summary>当前可直接采样的直通 alpha 纹理资源集；还没有可用结果时为 null。</summary>
+    public IResourceSet PresentedTextureSet =>
+        presentedIndex >= 0 && slots.Length > 0 ? slots[presentedIndex].StraightSampleSet : null;
+
+    /// <summary>呈现纹理里实际有效的 UV 区域（量化后目标尺寸可能大于内容区域）。</summary>
+    public Vector2 PresentedUvMax =>
+        presentedIndex >= 0 && slots.Length > 0 ? slots[presentedIndex].UvMax : Vector2.One;
+
+    /// <summary>
+    /// 把上一帧已提交的结果提升为呈现目标。每次 Compose 都要调用：
+    /// 内容不再变化时不会再走 <see cref="Submit"/>，但「新结果晚一帧上屏」仍要完成。
+    /// </summary>
+    public void PromotePresentation()
+    {
+        if (immediateMode || slots.Length <= 1 || pendingIndex < 0)
+            return;
+        if (pendingIndex == presentedIndex)
+            return;
+
+        var fence = slots[pendingIndex].Fence;
+        if (fence != null && !fence.IsSignaled)
+            return;
+
+        presentedIndex = pendingIndex;
+    }
+
+    #endregion
+
+    #region 提交
+
+    /// <summary>
+    /// 把 <paramref name="scope"/> 从 <paramref name="camera"/> 的视角渲染到下一张槽位并提交。
+    /// </summary>
+    /// <param name="scope">场景根</param>
+    /// <param name="camera">相机</param>
+    /// <param name="pixelSize">视口像素尺寸（= 控件在屏幕上的最终像素大小）</param>
+    public void Submit(Scope scope, ScopeCamera camera, Vector2 pixelSize)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(camera);
+
+        float viewW = MathF.Max(pixelSize.X, 1f);
+        float viewH = MathF.Max(pixelSize.Y, 1f);
+
+        // 目标尺寸按 64 像素一档量化：缩放动画不会每帧换纹理。
+        uint targetW = Quantize(viewW);
+        uint targetH = Quantize(viewH);
+        EnsureSlots(targetW, targetH);
+
+        var slot = slots[writeIndex];
+
+        // 复用槽位前确认上一次使用它的提交已完成。
+        if (slot.Fence != null)
+        {
+            if (!slot.Fence.IsSignaled)
+                slot.Fence.Wait();
+            slot.Fence.Dispose();
+            slot.Fence = null;
+        }
+
+        // ---- CPU 侧合并（本地顶点 → 世界空间，材质色/不透明度烘进顶点色） ----
+        Compose(scope, camera);
+        LastVertexCount = arena.Count;
+
+        // ---- 上传顶点 ----
+        bool hasGeometry = arena.Count > 0;
+        if (hasGeometry)
+        {
+            EnsureVertexBuffer(slot, (uint)(arena.Count * ScopeVertex.SizeInBytes));
+            slot.VertexBuffer.Update(0, MemoryMarshal.AsBytes(arena.Span));
+        }
+
+        // ---- 更新帧 UBO ----
+        UpdateFrameUniform(slot, scope, camera, viewW, viewH);
+
+        // ---- 录制 ----
+        commandList ??= device.ResourceFactory.CreateCommandList("ScopeRenderer");
+        int opaqueCount = opaqueVertices.Count;
+        int transparentCount = arena.Count - opaqueCount;
+        int opaqueTriCount = opaqueCount - opaqueCount % 3;
+        int transparentTriCount = transparentCount - transparentCount % 3;
+
+        using (commandList.Record())
+        {
+            // 1) 3D pass → 场景目标（颜色 + 深度）
+            commandList.SetRenderTarget(slot.SceneTarget);
+            commandList.ClearColorTarget(0, new RgbaFloat(0f, 0f, 0f, 0f));
+            commandList.ClearDepthTarget(1f);
+
+            if (opaqueTriCount > 0)
+            {
+                commandList.SetPipeline(opaquePipeline);
+                commandList.SetViewport(0f, 0f, viewW, viewH);
+                commandList.SetGraphicsResourceSet(0, slot.FrameSet);
+                commandList.SetVertexBuffer(0, slot.VertexBuffer);
+                commandList.Draw((uint)opaqueTriCount, 1, 0, 0);
+            }
+
+            if (transparentTriCount > 0)
+            {
+                commandList.SetPipeline(transparentPipeline);
+                commandList.SetViewport(0f, 0f, viewW, viewH);
+                commandList.SetGraphicsResourceSet(0, slot.FrameSet);
+                commandList.SetVertexBuffer(0, slot.VertexBuffer);
+                commandList.Draw((uint)transparentTriCount, 1, (uint)opaqueCount, 0);
+            }
+
+            // 2) 预乘还原 pass → 直通 alpha 目标
+            commandList.SetRenderTarget(slot.StraightTarget);
+            commandList.ClearColorTarget(0, new RgbaFloat(0f, 0f, 0f, 0f));
+            commandList.SetPipeline(unpremultiplyPipeline);
+            commandList.SetViewport(0f, 0f, targetW, targetH);
+            commandList.SetGraphicsResourceSet(0, slot.SceneSampleSet);
+            commandList.SetVertexBuffer(0, fullscreenQuadBuffer);
+            commandList.Draw(6, 1, 0, 0);
+        }
+
+        // ---- 提交并取 fence ----
+        IGraphicsFence fence = null;
+        if (device is IGraphicsDeviceFences fences)
+            fence = fences.SubmitCommandsAndAcquireFence(commandList);
+        else
+            device.SubmitCommands(commandList);
+        slot.Fence = fence;
+
+        slot.UvMax = new Vector2(
+            MathF.Min(viewW / targetW, 1f),
+            MathF.Min(viewH / targetH, 1f)
+        );
+
+        // ---- 推进槽位 ----
+        pendingIndex = writeIndex;
+        bool presentNow = immediateMode || slots.Length == 1 || presentedIndex < 0;
+        if (presentNow)
+        {
+            if (fence != null)
+                fence.Wait();
+            presentedIndex = writeIndex;
+        }
+        writeIndex = (writeIndex + 1) % slots.Length;
+        LastFrameRendered = true;
+    }
+
+    #endregion
+
+    #region 合并（CPU）
+
+    /// <summary>把 Scene 的顶点合并成一段世界空间流：前段不透明、后段透明（远→近）。</summary>
+    private void Compose(Scope scope, ScopeCamera camera)
+    {
+        opaqueVertices.Clear();
+        transparentVertices.Clear();
+        transparentBlocks.Clear();
+        arena.Clear();
+
+        Vector3 cameraPos = camera.Position;
+        Matrix4x4 scopeWorld = scope.GetLocalMatrix();
+        Walk(scope, scopeWorld, FallbackMaterial, 1f, cameraPos);
+
+        // 不透明段
+        arena.AddRange(opaqueVertices.Span);
+
+        // 透明段：按到相机的距离从远到近
+        transparentBlocks.Sort(static (a, b) => b.DepthSquared.CompareTo(a.DepthSquared));
+        var src = transparentVertices.Span;
+        foreach (var block in transparentBlocks)
+        {
+            for (int i = 0; i < block.Count; i++)
+                arena.Add(src[block.Start + i]);
+        }
+
+        // 顶点数对齐到 3 的倍数（不足时丢弃尾部，与 UI 的约定一致）
+        while (arena.Count % 3 != 0)
+            arena.RemoveLast();
+    }
+
+    private void Walk(
+        ScopeObject obj,
+        in Matrix4x4 parentWorld,
+        ScopeMaterial inheritedMaterial,
+        float inheritedOpacity,
+        Vector3 cameraPos
+    )
+    {
+        if (!obj.Visible)
+            return;
+
+        Matrix4x4 world = obj.GetLocalMatrix() * parentWorld;
+        ScopeMaterial material = obj.Material ?? inheritedMaterial;
+        float opacity = inheritedOpacity * Math.Clamp(obj.Opacity, 0f, 1f);
+
+        obj.EnsureContent();
+        var verts = obj.LocalVertices;
+        if (verts.Length > 0)
+            EmitBlock(verts, world, material, opacity, cameraPos, obj.LocalCenter);
+
+        if (obj is ScopeContainer container)
+        {
+            var children = container.Children;
+            for (int i = 0; i < children.Count; i++)
+                Walk(children[i], world, material, opacity, cameraPos);
+        }
+    }
+
+    private void EmitBlock(
+        ReadOnlySpan<ScopeVertex> verts,
+        in Matrix4x4 world,
+        ScopeMaterial material,
+        float opacity,
+        Vector3 cameraPos,
+        Vector3 localCenter
+    )
+    {
+        // 法线矩阵 = 世界矩阵的逆转置（非均匀缩放时方向才正确）
+        Matrix4x4 normalMatrix;
+        if (!Matrix4x4.Invert(world, out var inv))
+            normalMatrix = world;
+        else
+            normalMatrix = Matrix4x4.Transpose(inv);
+
+        // 材质色 × 对象不透明度（顶点色自己再乘）
+        RgbaFloat mc = material.Color;
+
+        var target = material.Transparent ? transparentVertices : opaqueVertices;
+        int start = target.Count;
+
+        for (int i = 0; i < verts.Length; i++)
+        {
+            ref readonly var v = ref verts[i];
+
+            Vector3 p = Vector3.Transform(v.Position, world);
+            Vector3 n = Vector3.TransformNormal(v.Normal, normalMatrix);
+            float nl = n.Length();
+            if (nl > 1e-8f)
+                n /= nl;
+
+            var color = new RgbaFloat(
+                v.Color.R * mc.R,
+                v.Color.G * mc.G,
+                v.Color.B * mc.B,
+                v.Color.A * mc.A * opacity
+            );
+
+            target.Add(new ScopeVertex(p, n, color, v.UV));
+        }
+
+        if (material.Transparent)
+        {
+            Vector3 worldCenter = Vector3.Transform(localCenter, world);
+            transparentBlocks.Add(
+                new TransparentBlock
+                {
+                    Start = start,
+                    Count = target.Count - start,
+                    DepthSquared = (worldCenter - cameraPos).LengthSquared(),
+                }
+            );
+        }
+    }
+
+    #endregion
+
+    #region 槽位与 GPU 资源
+
+    private static uint Quantize(float value) =>
+        (uint)(MathF.Max(1f, MathF.Ceiling(value / 64f)) * 64f);
+
+    private int EffectiveSlotCount => immediateMode ? 1 : bufferCount;
+
+    private void EnsureSlots(uint width, uint height)
+    {
+        if (slots.Length > 0 && slots[0].Width == width && slots[0].Height == height)
+            return;
+
+        ReleaseSlots();
+
+        int count = EffectiveSlotCount;
+        slots = new Slot[count];
+        for (int i = 0; i < count; i++)
+            slots[i] = CreateSlot(width, height);
+
+        EnsurePipelines(slots[0]);
+
+        writeIndex = 0;
+        pendingIndex = -1;
+        presentedIndex = -1;
+    }
+
+    private Slot CreateSlot(uint width, uint height)
+    {
+        var factory = device.ResourceFactory;
+
+        var sceneTarget = factory.CreateRenderTarget(
+            new RenderTargetCreateInfo
+            {
+                Width = width,
+                Height = height,
+                ColorFormats = [PixelFormat.R8G8B8A8UNorm],
+                DepthFormat = PixelFormat.D24UNormS8UInt,
+            }
+        );
+
+        var straightTarget = factory.CreateRenderTarget(
+            new RenderTargetCreateInfo
+            {
+                Width = width,
+                Height = height,
+                ColorFormats = [PixelFormat.R8G8B8A8UNorm],
+            }
+        );
+
+        var frameBuffer = factory.CreateBuffer(
+            new BufferCreateInfo
+            {
+                SizeInBytes = FrameUniformBytes,
+                Usage = BufferUsage.Uniform | BufferUsage.Dynamic,
+            }
+        );
+
+        return new Slot
+        {
+            Width = width,
+            Height = height,
+            SceneTarget = sceneTarget,
+            StraightTarget = straightTarget,
+            SceneSampleSet = factory.CreateResourceSet(
+                new ResourceSetCreateInfo
+                {
+                    Layout = sampleLayout,
+                    Texture = sceneTarget.ColorTextures[0],
+                }
+            ),
+            StraightSampleSet = factory.CreateResourceSet(
+                new ResourceSetCreateInfo
+                {
+                    Layout = quadLayout,
+                    Texture = straightTarget.ColorTextures[0],
+                }
+            ),
+            FrameBuffer = frameBuffer,
+            FrameSet = factory.CreateResourceSet(
+                new ResourceSetCreateInfo
+                {
+                    Layout = frameLayout,
+                    Bindings = [ResourceBinding.FromBuffer(frameBuffer)],
+                }
+            ),
+        };
+    }
+
+    private void EnsurePipelines(Slot template)
+    {
+        if (opaquePipeline != null)
+            return;
+
+        var factory = device.ResourceFactory;
+
+        meshVertexShader = factory.CreateShader(
+            new ShaderCreateInfo
+            {
+                Stage = ShaderStage.Vertex,
+                Bytes = Encoding.UTF8.GetBytes(MeshVertexCode),
+                EntryPoint = "main",
+                ResourceLayout = frameLayout,
+            }
+        );
+        meshFragmentShader = factory.CreateShader(
+            new ShaderCreateInfo
+            {
+                Stage = ShaderStage.Fragment,
+                Bytes = Encoding.UTF8.GetBytes(MeshFragmentCode),
+                EntryPoint = "main",
+                ResourceLayout = frameLayout,
+            }
+        );
+        fullscreenVertexShader = factory.CreateShader(
+            new ShaderCreateInfo
+            {
+                Stage = ShaderStage.Vertex,
+                Bytes = Encoding.UTF8.GetBytes(FullscreenVertexCode),
+                EntryPoint = "main",
+            }
+        );
+        fullscreenFragmentShader = factory.CreateShader(
+            new ShaderCreateInfo
+            {
+                Stage = ShaderStage.Fragment,
+                Bytes = Encoding.UTF8.GetBytes(FullscreenFragmentCode),
+                EntryPoint = "main",
+                ResourceLayout = sampleLayout,
+            }
+        );
+
+        var meshLayout = new VertexLayoutDescription
+        {
+            Attributes =
+            [
+                new() { Format = VertexFormat.Float3, Offset = 0 }, // Position
+                new() { Format = VertexFormat.Float3, Offset = 12 }, // Normal
+                new() { Format = VertexFormat.Float4, Offset = 24 }, // Color
+                new() { Format = VertexFormat.Float2, Offset = 40 }, // UV
+            ],
+            Stride = ScopeVertex.SizeInBytes,
+        };
+
+        var fullscreenLayout = new VertexLayoutDescription
+        {
+            Attributes =
+            [
+                new() { Format = VertexFormat.Float2, Offset = 0 }, // Position
+                new() { Format = VertexFormat.Float2, Offset = 8 }, // UV
+            ],
+            Stride = FullscreenVertex.SizeInBytes,
+        };
+
+        var depthOpaque = new DepthStencilStateDescription
+        {
+            DepthTestEnabled = true,
+            DepthWriteEnabled = true,
+            DepthComparison = CompareFunction.LessOrEqual,
+        };
+
+        var depthTransparent = new DepthStencilStateDescription
+        {
+            DepthTestEnabled = true,
+            DepthWriteEnabled = false,
+            DepthComparison = CompareFunction.LessOrEqual,
+        };
+
+        // 预乘 alpha 混合：源已乘过 alpha，因子用 One。
+        var premultipliedBlend = new BlendStateDescription
+        {
+            AttachmentStates =
+            [
+                new BlendAttachmentDescription
+                {
+                    BlendEnabled = true,
+                    SourceColorFactor = BlendFactor.One,
+                    DestinationColorFactor = BlendFactor.InverseSourceAlpha,
+                    ColorFunction = BlendOperation.Add,
+                    SourceAlphaFactor = BlendFactor.One,
+                    DestinationAlphaFactor = BlendFactor.InverseSourceAlpha,
+                    AlphaFunction = BlendOperation.Add,
+                },
+            ],
+        };
+
+        var rasterizer = new RasterizerStateDescription
+        {
+            CullMode = FaceCullMode.None,
+            FillMode = PolygonFillMode.Solid,
+            FrontFace = FrontFace.Clockwise,
+            DepthClipEnabled = true,
+            ScissorTestEnabled = true,
+        };
+
+        GraphicsDescription MeshDescription(BlendStateDescription blend, DepthStencilStateDescription depth) =>
+            new()
+            {
+                RasterizerState = rasterizer,
+                PrimitiveTopology = PrimitiveTopology.TriangleList,
+                ShaderSet = new()
+                {
+                    VertexLayouts = [meshLayout],
+                    Shaders = [meshVertexShader, meshFragmentShader],
+                },
+                Outputs = template.SceneTarget.OutputFormat,
+                BlendState = blend,
+                DepthStencilState = depth,
+            };
+
+        opaquePipeline = factory.CreatePipeline(
+            new PipelineCreateInfo
+            {
+                Mode = MeshDescription(BlendStateDescription.SingleDisabled, depthOpaque),
+                ResourceLayouts = [frameLayout],
+            }
+        );
+
+        transparentPipeline = factory.CreatePipeline(
+            new PipelineCreateInfo
+            {
+                Mode = MeshDescription(premultipliedBlend, depthTransparent),
+                ResourceLayouts = [frameLayout],
+            }
+        );
+
+        var unpremultiplyRasterizer = new RasterizerStateDescription
+        {
+            CullMode = FaceCullMode.None,
+            FillMode = PolygonFillMode.Solid,
+            FrontFace = FrontFace.Clockwise,
+            DepthClipEnabled = false,
+            ScissorTestEnabled = true,
+        };
+
+        var unpremultiplyDescription = new GraphicsDescription
+        {
+            RasterizerState = unpremultiplyRasterizer,
+            PrimitiveTopology = PrimitiveTopology.TriangleList,
+            ShaderSet = new()
+            {
+                VertexLayouts = [fullscreenLayout],
+                Shaders = [fullscreenVertexShader, fullscreenFragmentShader],
+            },
+            Outputs = template.StraightTarget.OutputFormat,
+            BlendState = BlendStateDescription.SingleDisabled,
+            DepthStencilState = DepthStencilStateDescription.Disabled,
+        };
+
+        unpremultiplyPipeline = factory.CreatePipeline(
+            new PipelineCreateInfo
+            {
+                Mode = unpremultiplyDescription,
+                ResourceLayouts = [sampleLayout],
+            }
+        );
+
+        // 全屏四边形：顶点固定，只上传一次
+        fullscreenQuadBuffer = factory.CreateBuffer(
+            new BufferCreateInfo
+            {
+                SizeInBytes = FullscreenVertex.SizeInBytes * 6,
+                Usage = BufferUsage.Vertex | BufferUsage.Dynamic,
+            }
+        );
+
+        Span<FullscreenVertex> quad = stackalloc FullscreenVertex[6];
+        FillFullscreenQuad(quad);
+        fullscreenQuadBuffer.Update(0, MemoryMarshal.AsBytes(quad));
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 16)]
+    private struct FullscreenVertex
+    {
+        public const int SizeInBytes = 16;
+
+        [FieldOffset(0)]
+        public Vector2 Position;
+
+        [FieldOffset(8)]
+        public Vector2 UV;
+    }
+
+    private static void FillFullscreenQuad(Span<FullscreenVertex> quad)
+    {
+        quad[0] = new() { Position = new(-1f, 1f), UV = new(0f, 0f) };
+        quad[1] = new() { Position = new(1f, 1f), UV = new(1f, 0f) };
+        quad[2] = new() { Position = new(-1f, -1f), UV = new(0f, 1f) };
+        quad[3] = new() { Position = new(1f, 1f), UV = new(1f, 0f) };
+        quad[4] = new() { Position = new(1f, -1f), UV = new(1f, 1f) };
+        quad[5] = new() { Position = new(-1f, -1f), UV = new(0f, 1f) };
+    }
+
+    private void EnsureVertexBuffer(Slot slot, uint required)
+    {
+        if (slot.VertexBuffer != null && slot.VertexBuffer.SizeInBytes >= required)
+            return;
+
+        Release(slot.VertexBuffer);
+        slot.VertexBuffer = device.ResourceFactory.CreateBuffer(
+            new BufferCreateInfo
+            {
+                SizeInBytes = required,
+                Usage = BufferUsage.Vertex | BufferUsage.Dynamic,
+            }
+        );
+    }
+
+    private void UpdateFrameUniform(Slot slot, Scope scope, ScopeCamera camera, float viewW, float viewH)
+    {
+        Matrix4x4 vp = camera.GetViewProjection(new Vector2(viewW, viewH));
+
+        Span<float> data = stackalloc float[FrameUniformBytes / 4];
+        var vpFloats = MemoryMarshal.Cast<Matrix4x4, float>(MemoryMarshal.CreateSpan(ref vp, 1));
+        vpFloats.CopyTo(data[..16]);
+
+        Vector3 light = scope.LightDirection;
+        float len = light.Length();
+        light = len > 1e-8f ? light / len : new Vector3(0f, -1f, 0f);
+        data[16] = light.X;
+        data[17] = light.Y;
+        data[18] = light.Z;
+        data[19] = scope.AmbientLight;
+
+        slot.FrameBuffer.Update(0, MemoryMarshal.AsBytes(data));
+    }
+
+    private void ReleaseSlots()
+    {
+        foreach (var slot in slots)
+        {
+            if (slot == null)
+                continue;
+
+            if (slot.Fence != null)
+            {
+                try
+                {
+                    slot.Fence.Wait();
+                    slot.Fence.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning($"[DepthScope] fence release failed: {ex.Message}");
+                }
+                slot.Fence = null;
+            }
+
+            Release(slot.FrameSet);
+            Release(slot.FrameBuffer);
+            Release(slot.SceneSampleSet);
+            Release(slot.StraightSampleSet);
+            Release(slot.SceneTarget);
+            Release(slot.StraightTarget);
+            Release(slot.VertexBuffer);
+        }
+
+        slots = [];
+        writeIndex = 0;
+        pendingIndex = -1;
+        presentedIndex = -1;
+    }
+
+    /// <summary>释放 GPU 资源（延迟到设备空闲，避免还在被在途命令引用）。</summary>
+    private void Release(IDisposable resource)
+    {
+        if (resource is null)
+            return;
+
+        try
+        {
+            device.DisposeWhenIdle(resource);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(
+                $"[DepthScope] deferred dispose failed, falling back to immediate: {ex.Message}"
+            );
+            resource.Dispose();
+        }
+    }
+
+    /// <inheritdoc/>
+    public void Dispose()
+    {
+        ReleaseSlots();
+        Release(fullscreenQuadBuffer);
+        Release(commandList);
+        Release(unpremultiplyPipeline);
+        Release(transparentPipeline);
+        Release(opaquePipeline);
+        Release(fullscreenFragmentShader);
+        Release(fullscreenVertexShader);
+        Release(meshFragmentShader);
+        Release(meshVertexShader);
+        Release(sampleLayout);
+        Release(frameLayout);
+
+        fullscreenQuadBuffer = null;
+        commandList = null;
+        unpremultiplyPipeline = null;
+        transparentPipeline = null;
+        opaquePipeline = null;
+        fullscreenFragmentShader = null;
+        fullscreenVertexShader = null;
+        meshFragmentShader = null;
+        meshVertexShader = null;
+    }
+
+    #endregion
+
+    #region 着色器
+
+    private const string MeshVertexCode =
+        @"
+#version 450
+layout(location = 0) in vec3 Position;
+layout(location = 1) in vec3 Normal;
+layout(location = 2) in vec4 Color;
+layout(location = 3) in vec2 UV;
+
+layout(location = 0) out vec4 fsin_Color;
+layout(location = 1) out vec3 fsin_Normal;
+layout(location = 2) out vec2 fsin_UV;
+
+// set = 0 是抽象层统一约定（ResourceLayouts 的下标）。第 0 个布局 = 帧参数 UBO。
+layout(set = 0, binding = 0, std140) uniform Frame
+{
+    mat4 ViewProj;
+    vec4 Light; // xyz = 指向光源的方向，w = 环境光强度
+};
+
+void main()
+{
+    gl_Position = ViewProj * vec4(Position, 1.0);
+    fsin_Color = Color;
+    fsin_Normal = Normal;
+    fsin_UV = UV;
+}";
+
+    private const string MeshFragmentCode =
+        @"
+#version 450
+layout(location = 0) in vec4 fsin_Color;
+layout(location = 1) in vec3 fsin_Normal;
+layout(location = 2) in vec2 fsin_UV;
+
+layout(location = 0) out vec4 fsout_Color;
+
+layout(set = 0, binding = 0, std140) uniform Frame
+{
+    mat4 ViewProj;
+    vec4 Light;
+};
+
+void main()
+{
+    float nLen = length(fsin_Normal);
+    vec3 n = nLen > 1e-4 ? fsin_Normal / nLen : vec3(0.0);
+    float ndl = max(dot(n, Light.xyz), 0.0);
+    float ambient = clamp(Light.w, 0.0, 1.0);
+    vec3 lit = fsin_Color.rgb * (ambient + (1.0 - ambient) * ndl);
+    float a = clamp(fsin_Color.a, 0.0, 1.0);
+    // 预乘 alpha 输出：场景目标里存的就是预乘结果，由还原 pass 转回直通。
+    fsout_Color = vec4(lit * a, a);
+}";
+
+    private const string FullscreenVertexCode =
+        @"
+#version 450
+layout(location = 0) in vec2 Position;
+layout(location = 1) in vec2 UV;
+
+layout(location = 0) out vec2 fsin_UV;
+
+void main()
+{
+    gl_Position = vec4(Position, 0.0, 1.0);
+    fsin_UV = UV;
+}";
+
+    private const string FullscreenFragmentCode =
+        @"
+#version 450
+layout(location = 0) in vec2 fsin_UV;
+
+layout(location = 0) out vec4 fsout_Color;
+
+layout(set = 0, binding = 0) uniform sampler2D _texture;
+
+void main()
+{
+    vec4 s = texture(_texture, fsin_UV);
+    float a = s.a;
+    // 预乘 → 直通：UI 主 pass 是 SrcAlpha 直通混合，拿到预乘纹理会被乘两次而发暗。
+    vec3 rgb = a > 0.0001 ? s.rgb / a : vec3(0.0);
+    fsout_Color = vec4(rgb, a);
+}";
+
+    #endregion
+}
