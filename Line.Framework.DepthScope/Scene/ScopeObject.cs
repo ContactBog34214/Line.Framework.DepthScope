@@ -165,6 +165,25 @@ public abstract class ScopeObject
         return world;
     }
 
+    #region 布局管线
+
+    /// <summary>
+    /// 最近一次布局（<see cref="UpdateLayout"/>）得到的世界矩阵（本地 → 世界，双精度）。
+    /// <para>
+    /// 渲染（顶点管线）与拾取前由 <c>Scope.Layout()</c> 统一刷新，
+    /// 顶点管线只读这份缓存，不再自己沿父链乘矩阵。
+    /// </para>
+    /// </summary>
+    public Matrix4x4d WorldMatrix { get; private set; } = Matrix4x4d.Identity;
+
+    /// <summary>布局：由父级世界矩阵推出本对象的世界矩阵（容器会被 <c>ScopeContainer</c> 覆写以递归子级）。</summary>
+    internal virtual void UpdateLayout(in Matrix4x4d parentWorld)
+    {
+        WorldMatrix = GetLocalMatrix() * parentWorld;
+    }
+
+    #endregion
+
     #region 焦点
 
     /// <summary>成为焦点（位置焦点：带这次命中的信息）。</summary>
@@ -198,6 +217,14 @@ public abstract class ScopeObject
 
     /// <summary>父级变化时把已创建的管理器挂到新的父级下。</summary>
     internal void ReparentInput() => input?.SetParent(Parent?.Input);
+
+    /// <summary>
+    /// 候选命中的补充判定（对应 UI 控件的 <c>HitTest(local, size)</c>）：
+    /// <c>Scope.TryPick</c> 算出几何命中后调用；返回 <c>false</c> 时这次命中作废，
+    /// 继续找更远的候选。默认 <c>true</c>。
+    /// <para>例如 <c>ScopeScreen</c> 用它把「点上没有 UI 控件」的位置排除掉。</para>
+    /// </summary>
+    public virtual bool HitTest(in ScopeHit hit) => true;
 
     /// <summary>
     /// 本地空间射线拾取（<paramref name="localRay"/> 的 Direction 可以未归一化，

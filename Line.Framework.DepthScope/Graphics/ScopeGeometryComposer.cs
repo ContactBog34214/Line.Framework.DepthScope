@@ -1,0 +1,292 @@
+using System.Numerics;
+using Line.Framework.DepthScope.Materials;
+using Line.Framework.DepthScope.Scene;
+using Line.Framework.Graphics;
+using Line.Framework.Types;
+
+namespace Line.Framework.DepthScope.Graphics;
+
+/// <summary>一次绘制：arena 里的一段顶点 + 它用的贴图（null = 默认白纹理）。</summary>
+public struct ScopeBatch
+{
+    /// <summary>起点（arena 顶点下标）。</summary>
+    public int Start;
+
+    /// <summary>顶点数。</summary>
+    public int Count;
+
+    /// <summary>材质贴图（null = 不采样）。</summary>
+    public ITexture Texture;
+
+    /// <summary>所在块到相机距离的平方（透明批次从远到近排序用）。</summary>
+    public double DepthSquared;
+
+    /// <summary>提交顺序（同深度保持稳定排序）。</summary>
+    public int Order;
+}
+
+/// <summary>
+/// 顶点管线：把 <see cref="Scope"/> 的对象树合并成一段可上 GPU 的顶点流。
+/// <para>
+/// 流程（对应 UI 的容器合成：布局 → 顶点 → 裁剪）：
+/// </para>
+/// <list type="number">
+///   <item><b>布局</b>：<see cref="Scope.Layout"/> 刷新整棵树的 <see cref="ScopeObject.WorldMatrix"/>。</item>
+///   <item><b>顶点</b>：沿树取各对象的本地顶点（<see cref="ScopeObject.EnsureContent"/>），
+///         用世界矩阵变换到相机相对空间（double 算完再减相机位置、转 float），
+///         材质色 / 不透明度烘进顶点色，按材质分不透明 / 透明批次。</item>
+///   <item><b>3D Clip</b>：带 <see cref="ScopeContainer.ClipChildren"/> 的容器把它的裁剪盒
+///         （本地轴对齐盒）变换进顶点所在空间并与祖先裁剪区求交，
+///         由 <see cref="ScopeVertexClipper"/> 把超出盒子的三角形剔除 / 截断
+///         （逐层嵌套即平面并集，越往下裁剪区越紧）。</item>
+///   <item>透明段按到相机距离从远到近重排到 arena 后半段。</item>
+/// </list>
+/// </summary>
+public sealed class ScopeGeometryComposer
+{
+    private readonly ScopeVertexSink opaqueVertices = new();
+    private readonly ScopeVertexSink transparentVertices = new();
+    private readonly List<ScopeBatch> opaqueBatches = [];
+    private readonly List<ScopeBatch> transparentBatches = [];
+    private readonly ScopeVertexSink arena = new();
+    private int batchOrder;
+
+    /// <summary>兜底材质：不透明白色。</summary>
+    private static readonly ScopeMaterial FallbackMaterial = new();
+
+    /// <summary>合并结果：不透明段在前、透明段在后（已排序）。</summary>
+    public ScopeVertexSink Arena => arena;
+
+    /// <summary>不透明批次（按材质 / 贴图与出现顺序）。</summary>
+    public IReadOnlyList<ScopeBatch> OpaqueBatches => opaqueBatches;
+
+    /// <summary>透明批次（按到相机距离从远到近）。</summary>
+    public IReadOnlyList<ScopeBatch> TransparentBatches => transparentBatches;
+
+    /// <summary>
+    /// 顶点管线入口：布局 → 遍历 → 变换 → 裁剪 → 分批 / 排序。
+    /// </summary>
+    /// <param name="scope">场景根</param>
+    /// <param name="camera">相机（决定相机相对原点与透明批次排序）</param>
+    /// <param name="context">对象的呈现上下文（View 缩放 / 渲染像素尺寸）</param>
+    public void Compose(Scope scope, ScopeCamera camera, ScopeBuildContext context)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(camera);
+
+        opaqueVertices.Clear();
+        transparentVertices.Clear();
+        opaqueBatches.Clear();
+        transparentBatches.Clear();
+        arena.Clear();
+        batchOrder = 0;
+
+        scope.Layout();
+
+        Vector3d cameraPos = camera.Position;
+        Walk(scope, FallbackMaterial, 1f, cameraPos, default, false, context);
+
+        // 不透明段：直接就是 arena 的前半段（批次里的 Start 已经是最终下标）
+        arena.AddRange(opaqueVertices.Span);
+
+        // 透明段：按到相机的距离从远到近（同深度保持原顺序），并重排到 arena 后半段
+        transparentBatches.Sort(static (a, b) =>
+        {
+            int c = b.DepthSquared.CompareTo(a.DepthSquared);
+            return c != 0 ? c : a.Order.CompareTo(b.Order);
+        });
+        var src = transparentVertices.Span;
+        for (int b = 0; b < transparentBatches.Count; b++)
+        {
+            var batch = transparentBatches[b];
+            int newStart = arena.Count;
+            for (int i = 0; i < batch.Count; i++)
+                arena.Add(src[batch.Start + i]);
+            batch.Start = newStart;
+            transparentBatches[b] = batch;
+        }
+
+        // 顶点数对齐到 3 的倍数（不足时丢弃尾部，与 UI 的约定一致）
+        while (arena.Count % 3 != 0)
+            arena.RemoveLast();
+    }
+
+    private void Walk(
+        ScopeObject obj,
+        ScopeMaterial inheritedMaterial,
+        float inheritedOpacity,
+        Vector3d cameraPos,
+        ScopeClipVolume inheritedClip,
+        bool inheritedBackFaces,
+        ScopeBuildContext context
+    )
+    {
+        if (!obj.Visible)
+            return;
+
+        Matrix4x4d world = obj.WorldMatrix;
+
+        // 3D Clip：容器的裁剪盒在容器本地空间，变换到顶点输出空间（相机相对世界）后与祖先求交
+        ScopeClipVolume clip = inheritedClip;
+        bool backFaces = inheritedBackFaces;
+        if (obj is ScopeContainer container && container.ClipChildren.Value)
+        {
+            Matrix4x4d worldRel = world * Matrix4x4d.CreateTranslation(-cameraPos);
+            clip = clip.Intersect(container.LocalClipVolume.Transformed(worldRel));
+            // 裁剪后把原本被挡住的面（内壁）也画出来（子级继承）
+            backFaces |= container.ClipBackFaces.Value;
+        }
+
+        ScopeMaterial material = obj.Material ?? inheritedMaterial;
+        float opacity = inheritedOpacity * Math.Clamp(obj.Opacity, 0f, 1f);
+
+        obj.EnsureContent(context);
+        var verts = obj.LocalVertices;
+        if (verts.Length > 0)
+            EmitBlock(obj, verts, world, material, opacity, cameraPos, obj.LocalCenter, clip, backFaces);
+
+        if (obj is ScopeContainer childrenOwner)
+        {
+            var children = childrenOwner.Children;
+            for (int i = 0; i < children.Count; i++)
+                Walk(children[i], material, opacity, cameraPos, clip, backFaces, context);
+        }
+    }
+
+    private void EmitBlock(
+        ScopeObject owner,
+        ReadOnlySpan<ScopeVertex> verts,
+        in Matrix4x4d world,
+        ScopeMaterial material,
+        float opacity,
+        Vector3d cameraPos,
+        Vector3d localCenter,
+        ScopeClipVolume clip,
+        bool backFaces
+    )
+    {
+        // 法线矩阵 = 世界矩阵的逆转置（非均匀缩放时方向才正确）
+        Matrix4x4d normalMatrix;
+        if (!Matrix4x4d.Invert(world, out var inv))
+            normalMatrix = world;
+        else
+            normalMatrix = Matrix4x4d.Transpose(inv);
+
+        Vector3d worldCenter = Vector3d.Transform(localCenter, world);
+        double depthSquared = (worldCenter - cameraPos).LengthSquared();
+
+        ScopeMaterial current = null;
+        ScopeBatch batch = default;
+        List<ScopeBatch> batchList = null;
+        ScopeVertexSink vertexList = null;
+        bool hasBatch = false;
+
+        void Flush()
+        {
+            if (hasBatch && batch.Count > 0)
+                batchList.Add(batch);
+            hasBatch = false;
+        }
+
+        for (int i = 0; i + 2 < verts.Length; i += 3)
+        {
+            // 每个三角形可以用自己的材质（例如 ScopeBox 的六个面）；null 回退到对象材质
+            ScopeMaterial m = owner.GetVertexMaterial(i) ?? material;
+            if (!hasBatch || !ReferenceEquals(m, current))
+            {
+                Flush();
+                current = m;
+                batchList = m.Transparent ? transparentBatches : opaqueBatches;
+                vertexList = m.Transparent ? transparentVertices : opaqueVertices;
+                batch = new ScopeBatch
+                {
+                    Start = vertexList.Count,
+                    Count = 0,
+                    Texture = m.Texture,
+                    DepthSquared = depthSquared,
+                    Order = batchOrder++,
+                };
+                hasBatch = true;
+            }
+
+            if (clip.IsEmpty)
+                continue; // 裁剪区为空：整块剔除
+
+            ScopeVertex w0;
+            ScopeVertex w1;
+            ScopeVertex w2;
+            ref readonly var v0 = ref verts[i];
+            ref readonly var v1 = ref verts[i + 1];
+            ref readonly var v2 = ref verts[i + 2];
+
+            // 双精度世界变换 → 先减去相机位置（相机相对渲染）再转 float：
+            // 世界坐标再大（几百万单位）顶点在 GPU 侧也保持小数值、不抖。
+            w0 = TransformVertex(v0, world, normalMatrix, cameraPos, m, opacity);
+            w1 = TransformVertex(v1, world, normalMatrix, cameraPos, m, opacity);
+            w2 = TransformVertex(v2, world, normalMatrix, cameraPos, m, opacity);
+
+            int before = vertexList.Count;
+            if (!clip.HasClip)
+            {
+                vertexList.Add(w0);
+                vertexList.Add(w1);
+                vertexList.Add(w2);
+            }
+            else
+            {
+                // 3D Clip：完全在外 → 剔除，被平面穿过 → 截断（交点插值）
+                ScopeVertexClipper.ClipTriangle(w0, w1, w2, clip, vertexList);
+
+                // 裁剪后把原本被挡住的面也画出来：同一三角形反向绕序 + 反向法线再写一份
+                // （内壁）。仍被挡住的由深度测试自然隐藏，不做特殊处理。
+                if (backFaces)
+                {
+                    ScopeVertex r0 = Flip(w0);
+                    ScopeVertex r1 = Flip(w1);
+                    ScopeVertex r2 = Flip(w2);
+                    // 交换绕序（保持正面朝里）
+                    ScopeVertexClipper.ClipTriangle(r0, r2, r1, clip, vertexList);
+                }
+            }
+            batch.Count += vertexList.Count - before;
+        }
+
+        Flush();
+    }
+
+    /// <summary>翻转一条边的朝向：法线取反（位置 / 颜色 / UV 不动）。</summary>
+    private static ScopeVertex Flip(in ScopeVertex v) =>
+        new(v.Position, -v.Normal, v.Color, v.UV);
+
+    /// <summary>本地顶点 → 相机相对空间顶点（位置 / 法线 / 顶点色 × 材质色 × 不透明度）。</summary>
+    private static ScopeVertex TransformVertex(
+        in ScopeVertex v,
+        in Matrix4x4d world,
+        in Matrix4x4d normalMatrix,
+        Vector3d cameraPos,
+        ScopeMaterial m,
+        float opacity
+    )
+    {
+        Vector3d worldPos = Vector3d.Transform(v.Position, world);
+        Vector3 p = (Vector3)(worldPos - cameraPos);
+        Vector3d nd = Vector3d.TransformNormal(v.Normal, normalMatrix);
+        double nl = nd.Length();
+        if (nl > 1e-12)
+            nd = nd / nl;
+        Vector3 n = (Vector3)nd;
+        // 无光照材质：法线清零 → 着色器约定「法线长度为 0 = 原色输出」
+        if (m.Unlit)
+            n = Vector3.Zero;
+
+        RgbaFloat mc = m.Color;
+        var color = new RgbaFloat(
+            v.Color.R * mc.R,
+            v.Color.G * mc.G,
+            v.Color.B * mc.B,
+            v.Color.A * mc.A * opacity
+        );
+
+        return new ScopeVertex(p, n, color, v.UV);
+    }
+}

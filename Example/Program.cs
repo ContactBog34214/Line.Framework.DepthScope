@@ -253,6 +253,11 @@ public static class Program
             Name = "Cluster",
             Position = new Vector3d(-150f, 105f, 125f),
             Material = new ScopeMaterial { Color = new RgbaFloat(0.35f, 0.85f, 0.95f, 1f) },
+            // 3D Clip：容器把子树裁到这个本地盒里（±55 × ±50 × ±30）——
+            // 超出盒子的部分被剔除 / 截断，整组旋转时裁剪盒跟着一起转
+            ClipChildren = new(true, false),
+            ClipSize = new Vector3d(110f, 100f, 60f),
+            ClipBackFaces = new(true, false), // 裁开后露出的内壁也画出来
             Children =
             [
                 new ScopeBox

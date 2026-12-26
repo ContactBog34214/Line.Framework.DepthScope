@@ -54,9 +54,10 @@ public sealed class ScopeScreenMouseHandler : ScopeMouseHandler
             Dispatch(new MouseButtonEvent(null, TimeSpan.Zero, button, false, p, 1));
             lastUiPoint = p;
 
-            // 点击（按下到松开移动很小）→ 把内部 UI 的焦点交给该点命中的控件
+            // 点击（按下到松开移动很小）→ 请求把内部 UI 的焦点交给该点命中的控件
+            // （RequestFocus：线程安全队列，渲染线程下一帧开头统一 FocusAt）
             if (pressActive && Vector2.Distance(p, pressPoint) <= ClickSlop)
-                screen.Root.FocusAt(p);
+                screen.Root.RequestFocus(p);
             pressActive = false;
         };
     }

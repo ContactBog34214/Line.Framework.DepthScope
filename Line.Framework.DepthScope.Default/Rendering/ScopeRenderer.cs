@@ -51,13 +51,8 @@ public sealed class ScopeRenderer : IDisposable
     private readonly int bufferCount;
     private readonly bool immediateMode;
 
-    private readonly ScopeVertexSink opaqueVertices = new();
-    private readonly ScopeVertexSink transparentVertices = new();
-    private readonly List<Batch> opaqueBatches = [];
-    private readonly List<Batch> transparentBatches = [];
-    private readonly ScopeVertexSink arena = new();
+    private readonly ScopeGeometryComposer composer = new();
     private readonly Dictionary<ITexture, IResourceSet> textureSets = [];
-    private int batchOrder;
     private ITexture whiteTexture;
     private IResourceSet whiteTextureSet;
     private IResourceLayout meshShaderHintLayout;
@@ -98,20 +93,7 @@ public sealed class ScopeRenderer : IDisposable
     private int pendingIndex = -1;
     private int presentedIndex = -1;
 
-    /// <summary>一次绘制：arena 里的一段顶点 + 它用的贴图（null = 默认白纹理）。</summary>
-    private struct Batch
-    {
-        public int Start;
-        public int Count;
-        public ITexture Texture;
-        public double DepthSquared;
-        public int Order;
-    }
-
     private static readonly RgbaFloat White = new(1f, 1f, 1f, 1f);
-
-    /// <summary>兜底材质：白色不透明。</summary>
-    private static readonly ScopeMaterial FallbackMaterial = new();
 
     /// <summary>本次提交实际写入的顶点数（诊断用）。</summary>
     public int LastVertexCount { get; private set; }
@@ -278,7 +260,8 @@ public sealed class ScopeRenderer : IDisposable
 
         // ---- CPU 侧合并（本地顶点 → 世界空间，材质色/不透明度烘进顶点色） ----
         // 传给对象的呈现上下文：View 的缩放 + View 实际渲染像素尺寸
-        Compose(scope, camera, new ScopeBuildContext(viewScale, renderSize));
+        composer.Compose(scope, camera, new ScopeBuildContext(viewScale, renderSize));
+        var arena = composer.Arena;
         LastVertexCount = arena.Count;
 
         // ---- 上传顶点 ----
@@ -304,8 +287,8 @@ public sealed class ScopeRenderer : IDisposable
             commandList.ClearDepthTarget(1f);
 
             // 按批次画：同材质/同贴图的连续顶点合在一次 Draw，贴图用 set = 1 绑定
-            DrawBatches(slot, opaquePipeline, opaqueBatches, renderSize);
-            DrawBatches(slot, transparentPipeline, transparentBatches, renderSize);
+            DrawBatches(slot, opaquePipeline, composer.OpaqueBatches, renderSize);
+            DrawBatches(slot, transparentPipeline, composer.TransparentBatches, renderSize);
 
             // 2) 还原 / 降采样 pass → 1× 的直通 alpha 目标
             //    （RGSS 时同一遍里做旋转网格 4 点降采样）
@@ -389,165 +372,10 @@ public sealed class ScopeRenderer : IDisposable
 
     #endregion
 
-    #region 合并（CPU）
-
-    /// <summary>
-    /// 把 Scene 的顶点合并成一段世界空间流：前段不透明、后段透明（远→近），
-    /// 并生成按（材质/贴图）分好的绘制批次。
-    /// </summary>
-    private void Compose(Scope scope, ScopeCamera camera, ScopeBuildContext context)
-    {
-        opaqueVertices.Clear();
-        transparentVertices.Clear();
-        opaqueBatches.Clear();
-        transparentBatches.Clear();
-        arena.Clear();
-        batchOrder = 0;
-
-        Vector3d cameraPos = camera.Position;
-        Matrix4x4d scopeWorld = scope.GetLocalMatrix();
-        Walk(scope, scopeWorld, FallbackMaterial, 1f, cameraPos, context);
-
-        // 不透明段：直接就是 arena 的前半段（批次里的 Start 已经是最终下标）
-        arena.AddRange(opaqueVertices.Span);
-
-        // 透明段：按到相机的距离从远到近（同深度保持原顺序），并重排到 arena 后半段
-        transparentBatches.Sort(static (a, b) =>
-        {
-            int c = b.DepthSquared.CompareTo(a.DepthSquared);
-            return c != 0 ? c : a.Order.CompareTo(b.Order);
-        });
-        var src = transparentVertices.Span;
-        for (int b = 0; b < transparentBatches.Count; b++)
-        {
-            var batch = transparentBatches[b];
-            int newStart = arena.Count;
-            for (int i = 0; i < batch.Count; i++)
-                arena.Add(src[batch.Start + i]);
-            batch.Start = newStart;
-            transparentBatches[b] = batch;
-        }
-
-        // 顶点数对齐到 3 的倍数（不足时丢弃尾部，与 UI 的约定一致）
-        while (arena.Count % 3 != 0)
-            arena.RemoveLast();
-    }
-
-    private void Walk(
-        ScopeObject obj,
-        in Matrix4x4d parentWorld,
-        ScopeMaterial inheritedMaterial,
-        float inheritedOpacity,
-        Vector3d cameraPos,
-        ScopeBuildContext context
-    )
-    {
-        if (!obj.Visible)
-            return;
-
-        Matrix4x4d world = obj.GetLocalMatrix() * parentWorld;
-        ScopeMaterial material = obj.Material ?? inheritedMaterial;
-        float opacity = inheritedOpacity * Math.Clamp(obj.Opacity, 0f, 1f);
-
-        obj.EnsureContent(context);
-        var verts = obj.LocalVertices;
-        if (verts.Length > 0)
-            EmitBlock(obj, verts, world, material, opacity, cameraPos, obj.LocalCenter);
-
-        if (obj is ScopeContainer container)
-        {
-            var children = container.Children;
-            for (int i = 0; i < children.Count; i++)
-                Walk(children[i], world, material, opacity, cameraPos, context);
-        }
-    }
-
-    private void EmitBlock(
-        ScopeObject owner,
-        ReadOnlySpan<ScopeVertex> verts,
-        in Matrix4x4d world,
-        ScopeMaterial material,
-        float opacity,
-        Vector3d cameraPos,
-        Vector3d localCenter
-    )
-    {
-        // 法线矩阵 = 世界矩阵的逆转置（非均匀缩放时方向才正确）
-        Matrix4x4d normalMatrix;
-        if (!Matrix4x4d.Invert(world, out var inv))
-            normalMatrix = world;
-        else
-            normalMatrix = Matrix4x4d.Transpose(inv);
-
-        Vector3d worldCenter = Vector3d.Transform(localCenter, world);
-        double depthSquared = (worldCenter - cameraPos).LengthSquared();
-
-        ScopeMaterial current = null;
-        Batch batch = default;
-        List<Batch> batchList = null;
-        ScopeVertexSink vertexList = null;
-        bool hasBatch = false;
-
-        void Flush()
-        {
-            if (hasBatch && batch.Count > 0)
-                batchList.Add(batch);
-            hasBatch = false;
-        }
-
-        for (int i = 0; i < verts.Length; i++)
-        {
-            // 每个顶点可以用自己的材质（例如 ScopeBox 的六个面）；null 回退到对象材质
-            ScopeMaterial m = owner.GetVertexMaterial(i) ?? material;
-            if (!hasBatch || !ReferenceEquals(m, current))
-            {
-                Flush();
-                current = m;
-                batchList = m.Transparent ? transparentBatches : opaqueBatches;
-                vertexList = m.Transparent ? transparentVertices : opaqueVertices;
-                batch = new Batch
-                {
-                    Start = vertexList.Count,
-                    Count = 0,
-                    Texture = m.Texture,
-                    DepthSquared = depthSquared,
-                    Order = batchOrder++,
-                };
-                hasBatch = true;
-            }
-
-            ref readonly var v = ref verts[i];
-
-            // 双精度世界变换 → 先减去相机位置（相机相对渲染）再转 float：
-            // 世界坐标再大（几百万单位）顶点在 GPU 侧也保持小数值、不抖。
-            Vector3d worldPos = Vector3d.Transform(v.Position, world);
-            Vector3 p = (Vector3)(worldPos - cameraPos);
-            Vector3d nd = Vector3d.TransformNormal(v.Normal, normalMatrix);
-            double nl = nd.Length();
-            if (nl > 1e-12)
-                nd = nd / nl;
-            Vector3 n = (Vector3)nd;
-            // 无光照材质：法线清零 → 着色器约定「法线长度为 0 = 原色输出」
-            if (m.Unlit)
-                n = Vector3.Zero;
-
-            RgbaFloat mc = m.Color;
-            var color = new RgbaFloat(
-                v.Color.R * mc.R,
-                v.Color.G * mc.G,
-                v.Color.B * mc.B,
-                v.Color.A * mc.A * opacity
-            );
-
-            vertexList.Add(new ScopeVertex(p, n, color, v.UV));
-            batch.Count++;
-        }
-
-        Flush();
-    }
+    #region 批次绘制
 
     /// <summary>按批次绘制一段顶点：每批换一次贴图（set = 1），同贴图连续批次复用绑定。</summary>
-    private void DrawBatches(Slot slot, IPipeline pipeline, List<Batch> batches, Vector2 renderSize)
+    private void DrawBatches(Slot slot, IPipeline pipeline, IReadOnlyList<ScopeBatch> batches, Vector2 renderSize)
     {
         if (batches.Count == 0)
             return;

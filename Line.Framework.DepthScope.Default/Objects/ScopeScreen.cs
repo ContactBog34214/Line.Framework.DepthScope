@@ -49,6 +49,8 @@ public sealed class ScopeScreen : ScopeObject
         this.uiRenderer = uiRenderer ?? throw new ArgumentNullException(nameof(uiRenderer));
         this.size = new DynamicValue<Vector2>(new Vector2(MathF.Max(1f, size.X), MathF.Max(1f, size.Y)));
         root.Name = "ScopeScreen.Root";
+        // 整块屏都可以作为命中目标：子控件优先（前面的挡住后面的），空白处由根容器接住
+        root.TouchMode = TouchMode.All;
         context = new ScopeBuildContext(1f, this.size);
         Material = material;
     }
@@ -73,6 +75,97 @@ public sealed class ScopeScreen : ScopeObject
             PointerUV = uv;
     }
 
+    /// <summary>
+    /// 屏内 UI 的命中测试（对应 UI 容器的 <c>HitTest</c> / <c>GetWidgetAt</c>）。
+    /// <paramref name="uiPoint"/> 是屏内 UI 坐标（左上原点、像素；= UV × <see cref="LastResolution"/>）。
+    /// <para>
+    /// 用内部 UI 根容器的命中测试判断：命中了某个子控件（前面的控件会挡住后面的），
+    /// 或者顶层容器的 <c>TouchMode</c> 本身就是 <c>All</c>（容器自己吃下点击）→ <c>true</c>；
+    /// 都没碰到 → <c>false</c>。
+    /// </para>
+    /// <para>
+    /// <b>线程安全</b>：UI 树归渲染线程所有，这里<b>只读</b>渲染线程在
+    /// <see cref="Render"/> 末尾生成的命中快照（<see cref="HitSnapshot"/>），
+    /// 不在输入线程上碰 UI 树 / 触发布局重建（那会和合成并发改视图集合）。
+    /// </para>
+    /// </summary>
+    public bool HitTest(Vector2 uiPoint)
+    {
+        HitSnapshot snap = hitSnapshot;
+        if (snap == null)
+            return false;
+
+        Vector2 res = snap.Resolution;
+        if (uiPoint.X < 0f || uiPoint.Y < 0f || uiPoint.X >= res.X || uiPoint.Y >= res.Y)
+            return false;
+
+        if (snap.WholeScreen)
+            return true; // 根容器 TouchMode == All：整块屏都是命中
+
+        int cx = Math.Clamp((int)(uiPoint.X / snap.Cell), 0, snap.Cols - 1);
+        int cy = Math.Clamp((int)(uiPoint.Y / snap.Cell), 0, snap.Rows - 1);
+        return snap.Cells[cy * snap.Cols + cx];
+    }
+
+    /// <summary>按屏上 UV（0..1，左上原点）做屏内命中测试。</summary>
+    public bool HitTestUV(Vector2 uv)
+    {
+        Vector2 res = LastResolution;
+        if (res.X <= 0f || res.Y <= 0f)
+            return false;
+        return HitTest(new Vector2(uv.X * res.X, uv.Y * res.Y));
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// 3D 射线打到屏幕上时再用屏内 UI 的命中测试过滤：点到没有控件的地方不算命中本屏
+    /// （射线继续往后找），因此屏上的鼠标 / 触摸输入只落在控件上（会被前面的控件挡住）。
+    /// </remarks>
+    public override bool HitTest(in ScopeHit hit) => HitTestUV(hit.UV);
+
+    /// <summary>渲染线程在 <see cref="Render"/> 末尾生成的命中快照（不可变，供输入线程读）。</summary>
+    private sealed class HitSnapshot
+    {
+        public Vector2 Resolution;
+        public bool WholeScreen;
+        public float Cell;
+        public int Cols;
+        public int Rows;
+        public bool[] Cells;
+    }
+
+    private const int HitCellSize = 4;
+    private volatile HitSnapshot hitSnapshot;
+    private volatile bool pendingClearFocus;
+
+    /// <summary>
+    /// 渲染线程：按网格采样内部 UI 的命中结果（只在根容器不是 <c>TouchMode.All</c> 时需要）。
+    /// </summary>
+    private HitSnapshot BuildHitSnapshot(Vector2 resolution)
+    {
+        int cols = Math.Max(1, (int)MathF.Ceiling(resolution.X / HitCellSize));
+        int rows = Math.Max(1, (int)MathF.Ceiling(resolution.Y / HitCellSize));
+        var cells = new bool[cols * rows];
+        for (int y = 0; y < rows; y++)
+        {
+            float py = MathF.Min(resolution.Y - 0.5f, y * HitCellSize + HitCellSize * 0.5f);
+            for (int x = 0; x < cols; x++)
+            {
+                float px = MathF.Min(resolution.X - 0.5f, x * HitCellSize + HitCellSize * 0.5f);
+                cells[y * cols + x] = root.HitTest(new Vector2(px, py), out _) != null;
+            }
+        }
+        return new HitSnapshot
+        {
+            Resolution = resolution,
+            WholeScreen = false,
+            Cell = HitCellSize,
+            Cols = cols,
+            Rows = rows,
+            Cells = cells,
+        };
+    }
+
     /// <summary>屏幕的世界尺寸（= UI 子树的设计分辨率；离屏分辨率按 View 像素尺寸换算）。</summary>
     public DynamicValue<Vector2> Size
     {
@@ -91,8 +184,51 @@ public sealed class ScopeScreen : ScopeObject
 
     private void HandleSizeChanged(Vector2 _) => InvalidateContent();
 
+    private DynamicValue<bool> doubleSided = new(true, false);
+
+    /// <summary>
+    /// 是否双面（默认 <c>true</c> = 正背两面都渲染、两侧都能点到）。
+    /// <para>
+    /// <c>true</c>：背面也渲染（多写一份反向绕序 + 反向法线的 quad），
+    /// 点击两侧都能命中。
+    /// </para>
+    /// <para>
+    /// <c>false</c>：只渲染正面（朝 -Z，默认相机一侧），背面不画也不可点
+    /// —— 从屏背面点击不会被算作命中（射线继续往后找）。
+    /// </para>
+    /// </summary>
+    public DynamicValue<bool> DoubleSided
+    {
+        get => doubleSided;
+        set
+        {
+            if (ReferenceEquals(doubleSided, value))
+                return;
+            if (doubleSided != null)
+                doubleSided.OnChange -= HandleDoubleSidedChanged;
+            doubleSided = value ?? new(true, false);
+            doubleSided.OnChange += HandleDoubleSidedChanged;
+            InvalidateContent();
+        }
+    }
+
+    private void HandleDoubleSidedChanged(bool _) => InvalidateContent();
+
     /// <summary>内容依赖 View 的缩放 / 像素尺寸（分辨率随 View 变）。</summary>
     protected override bool DependsOnBuildContext => true;
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// 失去焦点时清掉内部 UI 子树的位置焦点（与 <c>UIWindow.WhenFocusLost</c> 同款）：
+    /// 否则屏上的输入框会一直保持聚焦（<c>UIInput.FocusedInput</c> 不清空），
+    /// 输入模式（窗口文本输入 / IME）不会自动关闭，键还会继续打进输入框。
+    /// </remarks>
+    public override void WhenFocusLost()
+    {
+        base.WhenFocusLost();
+        // UI 树归渲染线程：标记一下，在 Render()（渲染线程）开头清空内部 UI 位置焦点
+        pendingClearFocus = true;
+    }
 
     /// <summary>把 UI 子树合成并渲染到离屏纹理。必须在渲染线程上调用。</summary>
     public void Render()
@@ -100,12 +236,40 @@ public sealed class ScopeScreen : ScopeObject
         Vector2 resolution = ResolveResolution(out float layoutScale);
         LastResolution = resolution;
 
+        // 失焦后的清焦点必须在渲染线程做（UI 树归渲染线程所有）
+        if (pendingClearFocus)
+        {
+            pendingClearFocus = false;
+            root.ClearFocusPosition();
+        }
+
         // UI 子树按世界尺寸设计，用 Scale 把它放大到离屏分辨率：
         // 子控件的 Rect 与文字 RenderScale 都会跟着放大（文字按该倍率重新光栅化）。
         root.Scale = layoutScale;
 
+        bool layoutWasDirty = root.LayoutDirty;
+
         EnsureTarget((uint)MathF.Ceiling(resolution.X), (uint)MathF.Ceiling(resolution.Y));
         uiRenderer.Render(root, target);
+
+        // 命中快照：输入线程只读这份快照（不碰 UI 树，避免与合成并发改视图集合）
+        if (root.TouchMode == TouchMode.All)
+        {
+            hitSnapshot = new HitSnapshot { Resolution = resolution, WholeScreen = true };
+        }
+        else
+        {
+            HitSnapshot prev = hitSnapshot;
+            if (
+                prev == null
+                || prev.WholeScreen
+                || layoutWasDirty
+                || prev.Resolution != resolution
+            )
+            {
+                hitSnapshot = BuildHitSnapshot(resolution);
+            }
+        }
     }
 
     /// <summary>
@@ -200,6 +364,10 @@ public sealed class ScopeScreen : ScopeObject
         if (Math.Abs(dz) < 1e-12)
             return false;
 
+        // 单面时只从正面（-Z 侧朝 +Z 看）可点：背面来的射线不算命中，继续往后找
+        if (!doubleSided.Value && dz <= 0d)
+            return false;
+
         double t = -localRay.Origin.Z / dz;
         if (t <= 0d)
             return false;
@@ -243,5 +411,16 @@ public sealed class ScopeScreen : ScopeObject
 
         // 绕序：从 -Z 侧（相机一侧）看逆时针
         writer.Quad(tl, bl, tr, br);
+
+        if (doubleSided.Value)
+        {
+            // 双面：背面再写一份（反向绕序 + 反向法线），从 +Z 侧看也是正面
+            var backNormal = new Vector3(0f, 0f, 1f);
+            var btl = new ScopeVertex(tl.Position, backNormal, white, tl.UV);
+            var bbl = new ScopeVertex(bl.Position, backNormal, white, bl.UV);
+            var btr = new ScopeVertex(tr.Position, backNormal, white, tr.UV);
+            var bbr = new ScopeVertex(br.Position, backNormal, white, br.UV);
+            writer.Quad(btl, btr, bbl, bbr); // 相对正面交换两个顶点（绕序反过来）
+        }
     }
 }
