@@ -170,9 +170,48 @@ public sealed class Scope : ScopeContainer
     /// </summary>
     public void Layout() => UpdateLayout(Matrix4x4d.Identity);
 
+    private readonly List<Func<ScopeRay, ScopeHit, bool>> hitTestFilters = [];
+
+    /// <summary>
+    /// 拾取（命中检测）的追加条件（检测流程）：<c>+= lambda</c> 添加、<c>-= lambda</c> 删除。
+    /// <para>
+    /// 每个候选命中在比较远近之前依次调用这些回调；任一返回 <c>false</c> 就作废这次候选，
+    /// 继续找更远的候选（不会因为最近的对象被否决就返回空）。回调参数：
+    /// <c>ray</c> 世界空间射线，<c>hit</c> 已经填好 <c>Target / Distance / LocalPoint / WorldPoint / UV</c> 的候选命中。
+    /// </para>
+    /// <para>
+    /// 裁剪（<see cref="ScopeContainer.ClipChildren"/>）的「命中点必须在裁剪区内」是更前置的硬性条件，
+    /// 先于这些过滤器生效。
+    /// </para>
+    /// </summary>
+    public event Func<ScopeRay, ScopeHit, bool> HitTestFilter
+    {
+        add
+        {
+            if (value != null)
+                hitTestFilters.Add(value);
+        }
+        remove
+        {
+            if (value != null)
+                hitTestFilters.Remove(value);
+        }
+    }
+
+    /// <summary>依次执行拾取过滤器：全部通过才返回 true。</summary>
+    private bool PassesHitTest(ScopeRay ray, in ScopeHit candidate)
+    {
+        for (int i = 0; i < hitTestFilters.Count; i++)
+        {
+            if (!hitTestFilters[i](ray, candidate))
+                return false;
+        }
+        return true;
+    }
+
     /// <summary>
     /// 射线拾取：遍历整棵（可见的）对象树，返回沿射线最近的命中。
-    /// <para>遵守 3D Clip：被裁剪区裁掉的命中点不算命中。</para>
+    /// <para>遵守 3D Clip（命中点必须在裁剪区内）与 <see cref="HitTestFilter"/> 的追加条件。</para>
     /// </summary>
     public bool TryPick(ScopeRay worldRay, out ScopeHit hit)
     {
@@ -184,7 +223,7 @@ public sealed class Scope : ScopeContainer
         return found;
     }
 
-    private static void PickWalk(
+    private void PickWalk(
         ScopeObject obj,
         ScopeRay worldRay,
         ScopeClipVolume inheritedClip,
@@ -211,13 +250,18 @@ public sealed class Scope : ScopeContainer
             if (obj.TryPick(localRay, out var localHit) && localHit.Distance > 0d && localHit.Distance < best)
             {
                 Vector3d worldPoint = worldRay.PointAt(localHit.Distance);
+                // 裁剪：命中点必须在裁剪区内（硬性前提）
                 if (clip.Contains(worldPoint))
                 {
-                    best = localHit.Distance;
                     localHit.Target = obj;
                     localHit.WorldPoint = worldPoint;
-                    hit = localHit;
-                    found = true;
+                    // 追加的检测流程（HitTestFilter）
+                    if (PassesHitTest(worldRay, localHit))
+                    {
+                        best = localHit.Distance;
+                        hit = localHit;
+                        found = true;
+                    }
                 }
             }
         }
