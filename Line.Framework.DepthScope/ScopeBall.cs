@@ -87,11 +87,12 @@ public sealed class ScopeBall : ScopeObject
                 var c = V(theta0, phi1);
                 var d = V(theta1, phi1);
 
-                // 两极处的退化三角形（面积 0）直接跳过
+                // 两极处的退化三角形（面积 0）直接跳过。
+                // 绕序按「从外面看逆时针」写（和 Box / Grid / OBJ 一致），这样开启背面剔除后不会翻面。
                 if (r != 0)
-                    writer.Triangle(a, b, c);
+                    writer.Triangle(a, c, b);
                 if (r != rings - 1)
-                    writer.Triangle(b, d, c);
+                    writer.Triangle(b, c, d);
             }
         }
     }

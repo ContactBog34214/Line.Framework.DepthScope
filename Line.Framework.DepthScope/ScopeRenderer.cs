@@ -595,11 +595,13 @@ public sealed class ScopeRenderer : IDisposable
             ],
         };
 
+        // 背面剔除：默认几何（Box / Ball / Grid / OBJ）的顶点都是「从外面看逆时针」，
+        // 所以正面 = 逆时针。双面都可见的薄片请自己把两个面都写出来（或以后加材质字段）。
         var rasterizer = new RasterizerStateDescription
         {
-            CullMode = FaceCullMode.None,
+            CullMode = FaceCullMode.Back,
             FillMode = PolygonFillMode.Solid,
-            FrontFace = FrontFace.Clockwise,
+            FrontFace = FrontFace.CounterClockwise,
             DepthClipEnabled = true,
             ScissorTestEnabled = true,
         };

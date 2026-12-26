@@ -25,10 +25,15 @@ public sealed class ScopeVertexSink : IScopeVertexWriter
     }
 
     /// <inheritdoc/>
+    /// <remarks>
+    /// 两个三角形绕序一致：(tl, tr, bl) 与 (tr, br, bl)。
+    /// 对比 UI 那套 Quad（tr, bl, br）：UI 不剔除背面所以无所谓，3D 开背面剔除后
+    /// 两个三角形绕序相反会让每个四边形少一半（被剔掉一半）。
+    /// </remarks>
     public void Quad(in ScopeVertex tl, in ScopeVertex tr, in ScopeVertex bl, in ScopeVertex br)
     {
         Triangle(tl, tr, bl);
-        Triangle(tr, bl, br);
+        Triangle(tr, br, bl);
     }
 
     /// <summary>直接追加一个顶点（供缓存复制等内部路径使用）。</summary>

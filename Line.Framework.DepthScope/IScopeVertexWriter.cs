@@ -14,6 +14,9 @@ public interface IScopeVertexWriter
     /// <summary>写入一个三角形。</summary>
     void Triangle(in ScopeVertex v0, in ScopeVertex v1, in ScopeVertex v2);
 
-    /// <summary>写入一个四边形（拆成两个三角形：tl/tr/bl 与 tr/bl/br）。</summary>
+    /// <summary>
+    /// 写入一个四边形，拆成两个<b>绕序一致</b>的三角形：tl/tr/bl 与 tr/br/bl。
+    /// <para>绕序不一致的两个三角形在开启背面剔除时会被剔掉一半。</para>
+    /// </summary>
     void Quad(in ScopeVertex tl, in ScopeVertex tr, in ScopeVertex bl, in ScopeVertex br);
 }

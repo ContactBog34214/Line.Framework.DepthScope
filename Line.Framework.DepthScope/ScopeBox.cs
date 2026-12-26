@@ -34,52 +34,62 @@ public sealed class ScopeBox : ScopeObject
 
         var white = new RgbaFloat(1f, 1f, 1f, 1f);
 
-        void Face(ScopeVertex a, ScopeVertex b, ScopeVertex c, ScopeVertex d)
+        // 每个面：给外法线 + 四个角，绕序统一校正成「从外面看逆时针」（(p1-p0)×(p2-p0) 与外法线同向）。
+        // 渲染器默认开了背面剔除，绕序反的面会被整面剔掉。
+        void Face(Vector3 normal, Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3)
         {
-            writer.Quad(a, b, c, d);
-        }
+            if (Vector3.Dot(Vector3.Cross(p1 - p0, p2 - p0), normal) < 0f)
+                (p1, p2) = (p2, p1);
 
-        ScopeVertex V(float x, float y, float z, float nx, float ny, float nz) =>
-            new(new Vector3(x, y, z), new Vector3(nx, ny, nz), white);
+            ScopeVertex V(Vector3 p) => new(p, normal, white);
+
+            writer.Quad(V(p0), V(p1), V(p2), V(p3));
+        }
 
         // +X / -X
         Face(
-            V(hx, -hy, -hz, 1, 0, 0),
-            V(hx, -hy, hz, 1, 0, 0),
-            V(hx, hy, -hz, 1, 0, 0),
-            V(hx, hy, hz, 1, 0, 0)
+            new Vector3(1f, 0f, 0f),
+            new Vector3(hx, -hy, -hz),
+            new Vector3(hx, -hy, hz),
+            new Vector3(hx, hy, -hz),
+            new Vector3(hx, hy, hz)
         );
         Face(
-            V(-hx, -hy, hz, -1, 0, 0),
-            V(-hx, -hy, -hz, -1, 0, 0),
-            V(-hx, hy, hz, -1, 0, 0),
-            V(-hx, hy, -hz, -1, 0, 0)
+            new Vector3(-1f, 0f, 0f),
+            new Vector3(-hx, -hy, hz),
+            new Vector3(-hx, -hy, -hz),
+            new Vector3(-hx, hy, hz),
+            new Vector3(-hx, hy, -hz)
         );
         // +Y（下）/ -Y（上）
         Face(
-            V(-hx, hy, -hz, 0, 1, 0),
-            V(hx, hy, -hz, 0, 1, 0),
-            V(-hx, hy, hz, 0, 1, 0),
-            V(hx, hy, hz, 0, 1, 0)
+            new Vector3(0f, 1f, 0f),
+            new Vector3(-hx, hy, -hz),
+            new Vector3(hx, hy, -hz),
+            new Vector3(-hx, hy, hz),
+            new Vector3(hx, hy, hz)
         );
         Face(
-            V(-hx, -hy, hz, 0, -1, 0),
-            V(hx, -hy, hz, 0, -1, 0),
-            V(-hx, -hy, -hz, 0, -1, 0),
-            V(hx, -hy, -hz, 0, -1, 0)
+            new Vector3(0f, -1f, 0f),
+            new Vector3(-hx, -hy, hz),
+            new Vector3(hx, -hy, hz),
+            new Vector3(-hx, -hy, -hz),
+            new Vector3(hx, -hy, -hz)
         );
         // +Z / -Z
         Face(
-            V(-hx, -hy, hz, 0, 0, 1),
-            V(hx, -hy, hz, 0, 0, 1),
-            V(-hx, hy, hz, 0, 0, 1),
-            V(hx, hy, hz, 0, 0, 1)
+            new Vector3(0f, 0f, 1f),
+            new Vector3(-hx, -hy, hz),
+            new Vector3(hx, -hy, hz),
+            new Vector3(-hx, hy, hz),
+            new Vector3(hx, hy, hz)
         );
         Face(
-            V(hx, -hy, -hz, 0, 0, -1),
-            V(-hx, -hy, -hz, 0, 0, -1),
-            V(hx, hy, -hz, 0, 0, -1),
-            V(-hx, hy, -hz, 0, 0, -1)
+            new Vector3(0f, 0f, -1f),
+            new Vector3(hx, -hy, -hz),
+            new Vector3(-hx, -hy, -hz),
+            new Vector3(hx, hy, -hz),
+            new Vector3(-hx, hy, -hz)
         );
     }
 }

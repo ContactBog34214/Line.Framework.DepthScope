@@ -62,7 +62,10 @@ public static class Program
             }
         );
 
-        var gpuModule = new VeldridGPUModule { Backend = GraphicBackend.Vulkan };
+        // 默认走 SDL3 自带的 GPU 后端（--veldrid 可切回 Veldrid 对比）
+        GPUModule gpuModule = args.Contains("--veldrid")
+            ? new VeldridGPUModule { Backend = GraphicBackend.Vulkan }
+            : new SDL3GPUModule { Backend = GraphicBackend.Vulkan };
         var inputModule = new InputModule { AutoMountDefaultHandlers = true };
         var ui = new UIModule();
         var rendererModule = new UIRendererModule { FramePerSecond = 240 };
