@@ -1,0 +1,256 @@
+using System.Diagnostics;
+using Stopwatch = System.Diagnostics.Stopwatch;
+using System.Numerics;
+using System.Reflection;
+using Line.Framework;
+using Line.Framework.Default.App;
+using Line.Framework.Default.App.Modules.Graphics;
+using Line.Framework.Default.App.Modules.IO;
+using Line.Framework.Default.App.Modules.Resource;
+using Line.Framework.Default.App.Modules.UI;
+using Line.Framework.Default.UIWidgets;
+using Line.Framework.DepthScope;
+using Line.Framework.Graphics;
+using Line.Framework.IO;
+using Line.Framework.Resource;
+using Line.Framework.Resource.Graphic;
+using Line.Framework.Types;
+using Line.Framework.UI;
+
+namespace Example;
+
+/// <summary>
+/// Line.Framework.DepthScope 的最小示例：
+/// 左边是一个 <see cref="ScopeView"/>（盒体 / 球体 / 透明玻璃 / OBJ 金字塔），
+/// 右边是性能图表与 FPS / UpdateMs 文字。
+/// </summary>
+public static class Program
+{
+    /// <summary>内联的 OBJ 金字塔（Y 向上，加载时会换算到本框架的 Y 向下）。</summary>
+    private const string PyramidObj = """
+        # 四棱锥：底面 y=-50，顶点 y=+50
+        v -60 -50 -60
+        v  60 -50 -60
+        v  60 -50  60
+        v -60 -50  60
+        v   0  50   0
+        g side
+        f 1 5 2
+        f 2 5 3
+        f 3 5 4
+        f 4 5 1
+        g base
+        f 1 4 3
+        f 1 3 2
+        """;
+
+    public static async Task Main(string[] args)
+    {
+        Log.EnableConsole(true);
+
+        var app = new Application { Name = "DepthScope Example", AppModules = [] };
+
+        var windowModule = new SDL3WindowModule(
+            new WindowCreateInfo
+            {
+                Title = "Line.Framework.DepthScope Example",
+                Width = 1280,
+                Height = 720,
+                Flags = WindowFlags.Resizable | WindowFlags.MouseFocus | WindowFlags.InputFocus,
+            }
+        );
+
+        var gpuModule = new VeldridGPUModule { Backend = GraphicBackend.Vulkan };
+        var inputModule = new InputModule { AutoMountDefaultHandlers = true };
+        var ui = new UIModule();
+        var rendererModule = new UIRendererModule { FramePerSecond = 240 };
+        var resourceModule = new ResourceModule();
+
+        app.AddModule(windowModule);
+        app.AddModule(gpuModule);
+        app.AddModule(inputModule);
+        app.AddModule(ui);
+        app.AddModule(rendererModule);
+        app.AddModule(resourceModule);
+
+        LoadFont(resourceModule.Resource);
+
+        // UI 树、ScopeView 与它的 GPU 资源必须在渲染线程（设备线程）上创建。
+        gpuModule.OnGpuThread(
+            () => BuildUI(gpuModule, ui, rendererModule, resourceModule.Resource),
+            "build UI"
+        );
+
+        bool quit = false;
+        windowModule.Window.CloseRequested += () => quit = true;
+
+        while (!quit && (windowModule.Window?.Exists ?? false))
+            await Task.Delay(10);
+
+        app.Dispose();
+    }
+
+    /// <summary>从内嵌资源加载一个等宽字体（Cascadia Mono，OFL 许可）。</summary>
+    private static void LoadFont(ResourceManager res)
+    {
+        var assembly = Assembly.GetExecutingAssembly();
+        using var stream = assembly.GetManifestResourceStream("Example.assets.CascadiaMono.ttf");
+        if (stream == null)
+        {
+            Log.Warning("[Example] Embedded font 'CascadiaMono.ttf' not found.");
+            return;
+        }
+
+        res.Create("Font", "mono", stream).GetAwaiter().GetResult();
+        res.GetResource<Font>("mono").GetAwaiter().GetResult();
+        res.AddAlias("Cascadia Mono", "mono");
+    }
+
+    private static void BuildUI(
+        GPUModule gpuModule,
+        UIModule ui,
+        UIRendererModule rendererModule,
+        ResourceManager res
+    )
+    {
+        var root = ui.Root;
+
+        // ---- 背景（实底，ScopeView 本身是透明底，直接叠在上面） ----
+        root.AddChild(
+            new UIBox
+            {
+                Name = "Background",
+                color = new RgbaFloat(0.07f, 0.07f, 0.10f, 1f),
+                Position = new Coord2(Vector2.Zero, Vector2.Zero),
+                Size = new Coord2(Vector2.Zero, Vector2.One),
+                TouchMode = TouchMode.None,
+            }
+        );
+
+        // ---- 3D 场景：1 坐标单位 = 1 UI offset ----
+        var scope = new Scope();
+        scope.Camera.Position = new Vector3(0f, 0f, -520f);
+        scope.Camera.FieldOfView = 55f;
+
+        var boxModel = new ScopeBox
+        {
+            Name = "Box",
+            Size = new Vector3(140f, 140f, 140f),
+            Material = new ScopeMaterial { Color = new RgbaFloat(0.45f, 0.55f, 1f, 1f) },
+        };
+        scope.AddChild(boxModel);
+
+        var ball = new ScopeBall
+        {
+            Name = "Ball",
+            Radius = 70f,
+            Material = new ScopeMaterial { Color = new RgbaFloat(1f, 0.55f, 0.35f, 1f) },
+        };
+        ball.Position = new Vector3(-210f, 20f, -40f);
+        scope.AddChild(ball);
+
+        // 透明对象：不写深度、按到相机的距离排序（垫在背景下可以看出透明叠色）
+        var glass = new ScopeBox
+        {
+            Name = "Glass",
+            Size = new Vector3(90f, 90f, 90f),
+            Material = new ScopeMaterial
+            {
+                Color = new RgbaFloat(0.4f, 0.9f, 0.8f, 0.35f),
+                Transparent = true,
+            },
+        };
+        glass.Position = new Vector3(210f, -30f, 30f);
+        scope.AddChild(glass);
+
+        // OBJ 模型（按 g 分组切成子网格，可以按分组名单独指定材质）
+        var pyramid = ScopeOBJ.Parse(PyramidObj);
+        pyramid.Name = "Pyramid";
+        pyramid.Position = new Vector3(0f, 150f, 40f);
+        pyramid.Material = new ScopeMaterial { Color = new RgbaFloat(0.6f, 0.9f, 0.5f, 1f) };
+        pyramid.SetMaterial("base", new ScopeMaterial { Color = new RgbaFloat(0.35f, 0.5f, 0.3f, 1f) });
+        scope.AddChild(pyramid);
+
+        // ---- 3D 视口 ----
+        var view = new ScopeView(gpuModule.Device, rendererModule.ResourceLayout, scope)
+        {
+            Name = "ScopeView",
+            Position = new Coord2(new Vector2(40f, 120f), Vector2.Zero),
+            Size = new Coord2(new Vector2(780f, 540f), Vector2.Zero),
+            TouchMode = TouchMode.None,
+        };
+        root.AddChild(view);
+
+        // ---- 性能图表 + FPS / UpdateMs 文字 ----
+        var mono = new List<string> { "Cascadia Mono" };
+
+        var perfText = new UIText(res)
+        {
+            Name = "PerfText",
+            FontId = mono,
+            FontSize = 30,
+            color = new RgbaFloat(0.85f, 0.9f, 1f, 1f),
+            XAlignment = Alignment.Left,
+            YAlignment = Alignment.Left,
+            Text = "-- FPS\n-- ms",
+            Position = new Coord2(new Vector2(24f, 20f), Vector2.Zero),
+            Size = new Coord2(new Vector2(360f, 90f), Vector2.Zero),
+            TouchMode = TouchMode.None,
+        };
+        root.AddChild(perfText);
+
+        var chart = new PerformanceChart(
+            res,
+            gpuModule.Device,
+            rendererModule.ResourceLayout,
+            rendererModule.DefaultResourceSet
+        )
+        {
+            Name = "FrameTimeChart",
+            Num = 256,
+            BufferSize = 1024,
+            MarkFontId = mono,
+            MarkPrefix = d => $"{d}ms",
+            Multiple = 5,
+            Position = new Coord2(Vector2.Zero, new Vector2(1f, 0f)),
+            Origin = new Vector2(1f, 0f),
+            Size = new Coord2(Vector2.Zero, new Vector2(0.34f, 0.45f)),
+            TouchMode = TouchMode.None,
+        };
+        root.AddChild(chart);
+
+        // ---- 动画 + 帧统计（ui.OnRender 在每帧合成前触发的渲染线程回调） ----
+        var clock = Stopwatch.StartNew();
+        int frames = 0;
+        double lastReport = 0;
+        double updateMs = 0;
+
+        ui.OnRender += dt =>
+        {
+            long t0 = Stopwatch.GetTimestamp();
+
+            float t = (float)clock.Elapsed.TotalSeconds;
+            boxModel.Rotation = new Vector3(t * 25f, t * 40f, 0f);
+            ball.Position = new Vector3(-210f, 20f + MathF.Sin(t * 1.5f) * 35f, -40f);
+            glass.Rotation = new Vector3(0f, t * 60f, 0f);
+            pyramid.Rotation = new Vector3(0f, t * 30f + 45f, 0f);
+
+            double spent = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            updateMs = updateMs <= 0 ? spent : updateMs * 0.9 + spent * 0.1;
+
+            chart.Update(dt);
+
+            frames++;
+            double now = clock.Elapsed.TotalSeconds;
+            if (now - lastReport >= 0.25)
+            {
+                double fps = frames / (now - lastReport);
+                frames = 0;
+                lastReport = now;
+                string text = $"{fps:0} FPS\n{updateMs:0.000} ms";
+                if (!string.Equals(perfText.Text.Value, text, StringComparison.Ordinal))
+                    perfText.Text = text;
+            }
+        };
+    }
+}
