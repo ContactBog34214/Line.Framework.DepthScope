@@ -50,6 +50,19 @@ public sealed class ScopeRenderer : IDisposable
     private readonly IResourceLayout resolveLayout;
     private IResourceLayout resolveShaderHintLayout;
     private readonly int bufferCount;
+    private bool simpleSlotMode;
+
+    /// <summary>
+    /// 显存预算（字节，默认 384 MiB；&lt;= 0 表示不限制）。
+    /// <para>
+    /// 槽位创建时会按「共享场景目标 + 每个槽位的直通目标」估算显存：
+    /// 超出预算就把槽位数往下减（最少 1 个）—— 超高分辨率 / 超采样时自动退成单槽。
+    /// </para>
+    /// </summary>
+    public long MemoryBudgetBytes { get; set; } = 384L << 20;
+
+    /// <summary>当前实际使用的槽位数（诊断用）。</summary>
+    public int SlotCount => slots.Length;
     private readonly bool immediateMode;
 
     private readonly ScopeGeometryComposer composer = new();
@@ -253,7 +266,12 @@ public sealed class ScopeRenderer : IDisposable
         uint sceneH = Quantize(renderSize.Y);
         uint straightW = Quantize(outW);
         uint straightH = Quantize(outH);
-        EnsureSlots(sceneW, sceneH, straightW, straightH);
+
+        // 1× 且无 RGSS：场景目标与直通目标同尺寸、不需要降采样。
+        // 单槽即可（不会出现「同一槽位被本帧渲染覆盖、上帧还在被主 UI 采样」）——
+        // 省掉一份输出尺寸的直通纹理。同队列提交顺序保证先渲染后采样。
+        bool simple = MathF.Abs(factor - 1f) < 1e-4f && !rgssMode;
+        EnsureSlots(sceneW, sceneH, straightW, straightH, simple);
 
         var slot = slots[writeIndex];
 
@@ -455,10 +473,17 @@ public sealed class ScopeRenderer : IDisposable
 
     private int EffectiveSlotCount => immediateMode ? 1 : bufferCount;
 
-    private void EnsureSlots(uint sceneW, uint sceneH, uint straightW, uint straightH)
+    private void EnsureSlots(
+        uint sceneW,
+        uint sceneH,
+        uint straightW,
+        uint straightH,
+        bool simple
+    )
     {
         if (
             slots.Length > 0
+            && simpleSlotMode == simple
             && sceneWidth == sceneW
             && sceneHeight == sceneH
             && slots[0].StraightWidth == straightW
@@ -470,9 +495,32 @@ public sealed class ScopeRenderer : IDisposable
 
         sceneWidth = sceneW;
         sceneHeight = sceneH;
+        simpleSlotMode = simple;
+
+        // 槽位数：配置值 → 简单模式（无需双缓冲）降到 1 → 再按显存预算往下减
+        int count = EffectiveSlotCount;
+        if (simple)
+            count = 1;
+
+        // 显存估算：共享场景目标（颜色 4 字节 + 深度）+ 每槽位的直通目标（RGBA8）
+        // 深度按后端实际占用取：D32S8 在 Vulkan 上是 8 字节打包，D24S8 是 4 字节
+        bool d32 = device.Capabilities.IsTextureFormatSupported(
+            PixelFormat.D32FloatS8UInt,
+            TextureUsage.DepthStencilTarget
+        );
+        long sceneBytes = (long)sceneW * sceneH * (4 + (d32 ? 8 : 4));
+        long slotBytes = (long)straightW * straightH * 4;
+        if (MemoryBudgetBytes > 0)
+        {
+            long left = MemoryBudgetBytes - sceneBytes;
+            int fit = left > 0 ? (int)Math.Max(1L, left / Math.Max(slotBytes, 1L)) : 1;
+            if (count > fit)
+                count = fit;
+        }
+        count = Math.Max(1, count);
+
         CreateSceneTarget(sceneW, sceneH);
 
-        int count = EffectiveSlotCount;
         slots = new Slot[count];
         for (int i = 0; i < count; i++)
             slots[i] = CreateSlot(straightW, straightH);
