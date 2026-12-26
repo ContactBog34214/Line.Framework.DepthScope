@@ -447,6 +447,7 @@ public static class Program
         root.AddChild(chart);
 
         // ---- 3D 里的 2D UI 屏：ScopeScreen（UI 子树 → 离屏纹理 → 无光照 quad） ----
+        // 屏里放一套小 UI 示例：标题、实时 FPS 文本、输入框、按钮、装饰条（设计尺寸 240×150）
         var screen = new ScopeScreen(gpuModule.Device, rendererModule, new Vector2(240f, 150f))
         {
             Name = "Screen",
@@ -462,29 +463,60 @@ public static class Program
                 TouchMode = TouchMode.None,
             }
         );
+        screen.Root.AddChild(
+            new UIText(res)
+            {
+                Name = "ScreenTitle",
+                FontId = mono,
+                FontSize = 22,
+                color = new RgbaFloat(0.95f, 0.85f, 0.55f, 1f),
+                XAlignment = Alignment.Left,
+                YAlignment = Alignment.Center,
+                Text = "Scope UI",
+                Position = new Coord2(new Vector2(10f, 6f), Vector2.Zero),
+                Size = new Coord2(new Vector2(220f, 26f), Vector2.Zero),
+                TouchMode = TouchMode.None,
+            }
+        );
+
         var screenText = new UIText(res)
         {
             Name = "ScreenText",
             FontId = mono,
-            FontSize = 34,
+            FontSize = 20,
             color = new RgbaFloat(0.75f, 0.9f, 1f, 1f),
-            XAlignment = Alignment.Center,
+            XAlignment = Alignment.Left,
             YAlignment = Alignment.Center,
             Text = "-- FPS",
-            Position = new Coord2(Vector2.Zero, Vector2.Zero),
-            Size = new Coord2(Vector2.Zero, Vector2.One),
+            Position = new Coord2(new Vector2(10f, 34f), Vector2.Zero),
+            Size = new Coord2(new Vector2(220f, 24f), Vector2.Zero),
             TouchMode = TouchMode.None,
         };
         screen.Root.AddChild(screenText);
 
-        // 屏内按钮（内部 2D UI 的可交互控件）：点击计数 +1（走 Scope → Screen 的输入转发）
+        // 输入框：点它可以把内部 UI 的焦点给到它（caret 出现；键盘事件暂无 3D 转发）
+        screen.Root.AddChild(
+            new UIInput(res)
+            {
+                Name = "ScreenInput",
+                FontId = mono,
+                FontSize = 18,
+                Text = "hello from 3D screen",
+                Hint = "type here...",
+                BackgroundColor = new RgbaFloat(0.16f, 0.2f, 0.32f, 1f),
+                Position = new Coord2(new Vector2(10f, 62f), Vector2.Zero),
+                Size = new Coord2(new Vector2(220f, 30f), Vector2.Zero),
+            }
+        );
+
+        // 屏内按钮：点击计数 +1（走 Scope → Screen 的输入转发）
         int screenClicks = 0;
         var screenButton = new UIButton
         {
             Name = "ScreenButton",
             color = new RgbaFloat(0.25f, 0.4f, 0.7f, 1f),
-            Position = new Coord2(new Vector2(152f, 98f), Vector2.Zero),
-            Size = new Coord2(new Vector2(76f, 40f), Vector2.Zero),
+            Position = new Coord2(new Vector2(152f, 102f), Vector2.Zero),
+            Size = new Coord2(new Vector2(78f, 34f), Vector2.Zero),
         };
         screenButton.WhenClick += (_, _) => screenClicks++;
         screen.Root.AddChild(screenButton);
@@ -493,13 +525,25 @@ public static class Program
             {
                 Name = "ScreenButtonText",
                 FontId = mono,
-                FontSize = 20,
+                FontSize = 18,
                 color = new RgbaFloat(0.9f, 0.95f, 1f, 1f),
                 XAlignment = Alignment.Center,
                 YAlignment = Alignment.Center,
                 Text = "TAP",
-                Position = new Coord2(new Vector2(152f, 98f), Vector2.Zero),
-                Size = new Coord2(new Vector2(76f, 40f), Vector2.Zero),
+                Position = new Coord2(new Vector2(152f, 102f), Vector2.Zero),
+                Size = new Coord2(new Vector2(78f, 34f), Vector2.Zero),
+                TouchMode = TouchMode.None,
+            }
+        );
+
+        // 底部装饰条
+        screen.Root.AddChild(
+            new UIBox
+            {
+                Name = "ScreenBar",
+                color = new RgbaFloat(0.45f, 0.55f, 1f, 1f),
+                Position = new Coord2(new Vector2(10f, 104f), Vector2.Zero),
+                Size = new Coord2(new Vector2(120f, 6f), Vector2.Zero),
                 TouchMode = TouchMode.None,
             }
         );
