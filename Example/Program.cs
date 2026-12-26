@@ -62,9 +62,13 @@ public static class Program
             }
         );
 
-        // 默认走 SDL3 自带的 GPU 后端（--veldrid 可切回 Veldrid 对比）
-        GPUModule gpuModule = args.Contains("--veldrid")
-            ? new VeldridGPUModule { Backend = GraphicBackend.Vulkan }
+        // 默认走 SDL3 自带的 GPU 后端；--veldrid 切 Veldrid；
+        // --vgpu 把后端设备包进 VGraphicsDevice（可运行中切换后端，验证 VGPU 兼容性）
+        GPUModule gpuModule =
+            args.Contains("--vgpu")
+                ? new VGraphicsGPUModule { Backend = GraphicBackend.Vulkan }
+            : args.Contains("--veldrid")
+                ? new VeldridGPUModule { Backend = GraphicBackend.Vulkan }
             : new SDL3GPUModule { Backend = GraphicBackend.Vulkan };
         var inputModule = new InputModule { AutoMountDefaultHandlers = true };
         var ui = new UIModule();
@@ -79,6 +83,16 @@ public static class Program
         app.AddModule(resourceModule);
 
         LoadFont(resourceModule.Resource);
+
+        // 测试钩子：--vgpu-switch 在启动 3 秒后把 VGPU 切到 Veldrid，验证切换后仍能正常渲染
+        if (args.Contains("--vgpu-switch") && gpuModule is VGraphicsGPUModule vgpuTest)
+        {
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(3000);
+                vgpuTest.RequestSwitchTo(false);
+            });
+        }
 
         // UI 树、ScopeView 与它的 GPU 资源必须在渲染线程（设备线程）上创建。
         gpuModule.OnGpuThread(
@@ -279,6 +293,20 @@ public static class Program
         };
         root.AddChild(perfText);
 
+        // 输入 ResolutionScale 的输入框：失焦（Esc / 点到别处）时解析文本并应用
+        var scaleInput = new ScaleInput(res, value => view.ResolutionScale = value)
+        {
+            Name = "ResolutionScaleInput",
+            FontId = mono,
+            FontSize = 22,
+            Text = "-1",
+            Hint = "ResolutionScale (-1=RGSS, 0=off, N=倍数)",
+            BackgroundColor = new RgbaFloat(0.12f, 0.13f, 0.18f, 1f),
+            Position = new Coord2(new Vector2(140f, 118f), Vector2.Zero),
+            Size = new Coord2(new Vector2(320f, 44f), Vector2.Zero),
+        };
+        root.AddChild(scaleInput);
+
         var chart = new PerformanceChart(
             res,
             gpuModule.Device,
@@ -331,8 +359,9 @@ public static class Program
 
         // ---- 自由相机输入：WASD 前后左右、Space 上升、Shift 下降、鼠标锁相对模式控制视角 ----
         // 视角只在视口拿到焦点时跟鼠标：点击 3D 视口 → 焦点落到 ScopeView →
-        // viewMouse.LockCursor = true → 窗口进入相对鼠标模式（光标被锁）；按 Tab 清掉
-        // 焦点（或点到视口外）→ 自动解锁光标。未锁定时鼠标照常当指针用。
+        // viewMouse.LockCursor = true → 窗口进入相对鼠标模式（光标被锁）；按 Esc（或 Tab）
+        // 清掉焦点 → 自动解锁光标。未锁定时鼠标照常当指针用。
+        // 键盘移动（WASD / Space / Shift）只在视口聚焦时处理。
         var input = inputModule.Legacy;
         var pressed = new HashSet<KeyCode>();
         var keyLock = new object();
@@ -341,7 +370,7 @@ public static class Program
         {
             lock (keyLock)
                 pressed.Add(key);
-            if (key == KeyCode.Tab)
+            if (key == KeyCode.Tab || key == KeyCode.Escape)
                 releaseRequested = true;
         };
         input.KeyUp += key =>
@@ -429,32 +458,36 @@ public static class Program
             }
 
             // -- WASD 只改水平面（Y 强制为 0）；上下只由 Space / Shift 控制 --
-            float dtSec = Math.Clamp((float)(dt / 1000.0), 0f, 0.1f);
-            float yawRad = camera.Rotation.Y * (MathF.PI / 180f);
-            // 相机 yaw=0 时朝 +Z（屏幕里），+X 朝右
-            Vector3 forward = new(MathF.Sin(yawRad), 0f, MathF.Cos(yawRad));
-            Vector3 right = new(MathF.Cos(yawRad), 0f, -MathF.Sin(yawRad));
+            // 只有视口在焦点链上时才处理这些按键（输入框聚焦时不抢键）。
+            if (viewFocused)
+            {
+                float dtSec = Math.Clamp((float)(dt / 1000.0), 0f, 0.1f);
+                float yawRad = camera.Rotation.Y * (MathF.PI / 180f);
+                // 相机 yaw=0 时朝 +Z（屏幕里），+X 朝右
+                Vector3 forward = new(MathF.Sin(yawRad), 0f, MathF.Cos(yawRad));
+                Vector3 right = new(MathF.Cos(yawRad), 0f, -MathF.Sin(yawRad));
 
-            Vector3 horizontal = Vector3.Zero;
-            if (IsPressed(KeyCode.W))
-                horizontal += forward;
-            if (IsPressed(KeyCode.S))
-                horizontal -= forward;
-            if (IsPressed(KeyCode.D))
-                horizontal += right;
-            if (IsPressed(KeyCode.A))
-                horizontal -= right;
-            horizontal.Y = 0f;
+                Vector3 horizontal = Vector3.Zero;
+                if (IsPressed(KeyCode.W))
+                    horizontal += forward;
+                if (IsPressed(KeyCode.S))
+                    horizontal -= forward;
+                if (IsPressed(KeyCode.D))
+                    horizontal += right;
+                if (IsPressed(KeyCode.A))
+                    horizontal -= right;
+                horizontal.Y = 0f;
 
-            Vector3 vertical = Vector3.Zero;
-            if (IsPressed(KeyCode.Space))
-                vertical -= Vector3.UnitY; // 上升（世界 +Y 向下）
-            if (IsPressed(KeyCode.LShift) || IsPressed(KeyCode.RShift))
-                vertical += Vector3.UnitY;
+                Vector3 vertical = Vector3.Zero;
+                if (IsPressed(KeyCode.Space))
+                    vertical -= Vector3.UnitY; // 上升（世界 +Y 向下）
+                if (IsPressed(KeyCode.LShift) || IsPressed(KeyCode.RShift))
+                    vertical += Vector3.UnitY;
 
-            Vector3 move = horizontal + vertical;
-            if (move.LengthSquared() > 1e-6f && dtSec > 0f)
-                camera.Position += Vector3.Normalize(move) * MoveSpeed * dtSec;
+                Vector3 move = horizontal + vertical;
+                if (move.LengthSquared() > 1e-6f && dtSec > 0f)
+                    camera.Position += Vector3.Normalize(move) * MoveSpeed * dtSec;
+            }
 
             // 朝向指示器的相机：旋转跟随主相机，位置放在「主轴原点正前方 D 处」——
             // 只转旋转的话原点会偏离画面中心（相机绕自己转，绕的不是指示器的原点）。
