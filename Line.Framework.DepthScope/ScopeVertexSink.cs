@@ -36,18 +36,18 @@ public sealed class ScopeVertexSink : IScopeVertexWriter
         Triangle(tr, br, bl);
     }
 
-    /// <summary>直接追加一个顶点（供缓存复制等内部路径使用）。</summary>
-    internal void Add(in ScopeVertex v) => list.Add(v);
+    /// <summary>直接追加一个顶点（供合并 / 缓存复制路径使用）。</summary>
+    public void Add(in ScopeVertex v) => list.Add(v);
 
     /// <summary>批量追加。</summary>
-    internal void AddRange(ReadOnlySpan<ScopeVertex> vertices)
+    public void AddRange(ReadOnlySpan<ScopeVertex> vertices)
     {
         for (int i = 0; i < vertices.Length; i++)
             list.Add(vertices[i]);
     }
 
     /// <summary>丢掉最后一个顶点（对齐到三角形边界用）。</summary>
-    internal void RemoveLast()
+    public void RemoveLast()
     {
         if (list.Count > 0)
             list.RemoveAt(list.Count - 1);

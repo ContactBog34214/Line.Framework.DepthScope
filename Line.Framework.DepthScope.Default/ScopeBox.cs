@@ -1,7 +1,7 @@
 using System.Numerics;
 using Line.Framework.Types;
 
-namespace Line.Framework.DepthScope;
+namespace Line.Framework.DepthScope.Objects;
 
 /// <summary>
 /// 盒体：以对象原点为中心，六个面各自带法线与 UV。几何单位与 Scope 坐标一致。
@@ -46,14 +46,14 @@ public sealed class ScopeBox : ScopeObject
     }
 
     /// <inheritdoc/>
-    protected internal override ScopeMaterial GetVertexMaterial(int vertexIndex)
+    public override ScopeMaterial GetVertexMaterial(int vertexIndex)
     {
         int face = vertexIndex / 6; // 每个面写 6 个顶点（Quad = 2 个三角形）
         return face >= 0 && face < FaceMaterials.Length ? FaceMaterials[face] : null;
     }
 
     /// <inheritdoc/>
-    protected internal override void BuildContent(IScopeVertexWriter writer)
+    protected override void BuildContent(IScopeVertexWriter writer)
     {
         float hx = size.X * 0.5f;
         float hy = size.Y * 0.5f;

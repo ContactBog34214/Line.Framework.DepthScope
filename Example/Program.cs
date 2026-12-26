@@ -11,6 +11,8 @@ using Line.Framework.Default.App.Modules.UI;
 using Line.Framework.Default.IO.Input;
 using Line.Framework.Default.UIWidgets;
 using Line.Framework.DepthScope;
+using Line.Framework.DepthScope.Default;
+using Line.Framework.DepthScope.Objects;
 using Line.Framework.Graphics;
 using Line.Framework.IO;
 using Line.Framework.IO.Events;

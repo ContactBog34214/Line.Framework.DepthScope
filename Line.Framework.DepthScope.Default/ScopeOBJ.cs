@@ -2,7 +2,7 @@ using System.Globalization;
 using System.Numerics;
 using Line.Framework.Types;
 
-namespace Line.Framework.DepthScope;
+namespace Line.Framework.DepthScope.Objects;
 
 /// <summary>
 /// OBJ 模型对象：加载时一次性解析成若干个 <see cref="ScopeMeshPart"/> 子对象
