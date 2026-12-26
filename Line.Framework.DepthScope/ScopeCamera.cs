@@ -34,7 +34,10 @@ public sealed class ScopeCamera
         }
     }
 
-    /// <summary>三向旋转（度）：X / Y / Z，按 Z→Y→X 依次绕世界轴旋转。</summary>
+    /// <summary>
+    /// 三向旋转（度）：依次绕 X（俯仰）、Y（水平转向）、Z（滚转）旋转。
+    /// <para>所以 <c>(俯仰, 水平角, 0)</c> 就是第一人称相机：转向不会带出倾侧。</para>
+    /// </summary>
     public Vector3 Rotation
     {
         get => rotation;
@@ -96,25 +99,18 @@ public sealed class ScopeCamera
     {
         get
         {
-            // 直接复用与 GetWorldMatrix 相同的旋转顺序，避免两处公式各写各的
-            const float Deg2Rad = MathF.PI / 180f;
-            Matrix4x4 rot =
-                Matrix4x4.CreateRotationZ(rotation.Z * Deg2Rad)
-                * Matrix4x4.CreateRotationY(rotation.Y * Deg2Rad)
-                * Matrix4x4.CreateRotationX(rotation.X * Deg2Rad);
-            return Vector3.Normalize(Vector3.TransformNormal(Vector3.UnitZ, rot));
+            // 与 GetWorldMatrix 共用同一个旋转矩阵，避免两处公式各写各的
+            Vector3 f = Vector3.TransformNormal(
+                Vector3.UnitZ,
+                ScopeObject.RotationFromEuler(rotation)
+            );
+            return Vector3.Normalize(f);
         }
     }
 
     /// <summary>相机世界矩阵（仅平移与旋转，无缩放）。</summary>
-    internal Matrix4x4 GetWorldMatrix()
-    {
-        const float Deg2Rad = MathF.PI / 180f;
-        return Matrix4x4.CreateRotationZ(rotation.Z * Deg2Rad)
-            * Matrix4x4.CreateRotationY(rotation.Y * Deg2Rad)
-            * Matrix4x4.CreateRotationX(rotation.X * Deg2Rad)
-            * Matrix4x4.CreateTranslation(position);
-    }
+    internal Matrix4x4 GetWorldMatrix() =>
+        ScopeObject.RotationFromEuler(rotation) * Matrix4x4.CreateTranslation(position);
 
     /// <summary>
     /// 世界坐标 → 视口像素坐标（左上原点、y 向下）。

@@ -45,7 +45,13 @@ public abstract class ScopeObject
         }
     }
 
-    /// <summary>三向旋转（度）：X / Y / Z 三个分量，按 Z→Y→X 的顺序依次绕父空间轴旋转。</summary>
+    /// <summary>
+    /// 三向旋转（度）：X / Y / Z 三个分量，依次绕 X、Y、Z 轴旋转（X → Y → Z）。
+    /// <para>
+    /// 顺序选成这个是为了让 <c>(俯仰, 水平角, 0)</c> 表现得像第一人称相机：
+    /// 先在本地的 X（右）轴上俯仰，再绕世界 Y 轴转向 —— 不会因为转向而带出倾侧。
+    /// </para>
+    /// </summary>
     public Vector3 Rotation
     {
         get => rotation;
@@ -127,15 +133,22 @@ public abstract class ScopeObject
 
     private void HandleMaterialChanged(ScopeMaterial m) => NotifyChanged();
 
-    /// <summary>本地 → 父空间的变换矩阵。</summary>
-    public Matrix4x4 GetLocalMatrix()
+    /// <summary>本地 → 父空间的变换矩阵（缩放 → 旋转 → 平移）。</summary>
+    public Matrix4x4 GetLocalMatrix() =>
+        Matrix4x4.CreateScale(scale)
+        * RotationFromEuler(rotation)
+        * Matrix4x4.CreateTranslation(position);
+
+    /// <summary>
+    /// 三向旋转（度）→ 旋转矩阵（行向量约定）：依次绕 X、Y、Z 旋转。
+    /// <para>对象与相机共用同一个顺序，避免两处各写一份公式。</para>
+    /// </summary>
+    public static Matrix4x4 RotationFromEuler(Vector3 rotationDegrees)
     {
         const float Deg2Rad = MathF.PI / 180f;
-        return Matrix4x4.CreateScale(scale)
-            * Matrix4x4.CreateRotationZ(rotation.Z * Deg2Rad)
-            * Matrix4x4.CreateRotationY(rotation.Y * Deg2Rad)
-            * Matrix4x4.CreateRotationX(rotation.X * Deg2Rad)
-            * Matrix4x4.CreateTranslation(position);
+        return Matrix4x4.CreateRotationX(rotationDegrees.X * Deg2Rad)
+            * Matrix4x4.CreateRotationY(rotationDegrees.Y * Deg2Rad)
+            * Matrix4x4.CreateRotationZ(rotationDegrees.Z * Deg2Rad);
     }
 
     #endregion
