@@ -171,33 +171,33 @@ public sealed class Scope : ScopeContainer
     {
         hit = default;
         bool found = false;
-        float best = float.MaxValue;
-        PickWalk(this, Matrix4x4.Identity, worldRay, ref found, ref best, ref hit);
+        double best = double.MaxValue;
+        PickWalk(this, Matrix4x4d.Identity, worldRay, ref found, ref best, ref hit);
         return found;
     }
 
     private static void PickWalk(
         ScopeObject obj,
-        in Matrix4x4 parentWorld,
+        in Matrix4x4d parentWorld,
         ScopeRay worldRay,
         ref bool found,
-        ref float best,
+        ref double best,
         ref ScopeHit hit
     )
     {
         if (!obj.Visible)
             return;
 
-        Matrix4x4 world = obj.GetLocalMatrix() * parentWorld;
+        Matrix4x4d world = obj.GetLocalMatrix() * parentWorld;
 
-        if (Matrix4x4.Invert(world, out var inv))
+        if (Matrix4x4d.Invert(world, out var inv))
         {
             var localRay = new ScopeRay(
-                Vector3.Transform(worldRay.Origin, inv),
-                Vector3.TransformNormal(worldRay.Direction, inv)
+                Vector3d.Transform(worldRay.Origin, inv),
+                Vector3d.TransformNormal(worldRay.Direction, inv)
             );
 
-            if (obj.TryPick(localRay, out var localHit) && localHit.Distance > 0f && localHit.Distance < best)
+            if (obj.TryPick(localRay, out var localHit) && localHit.Distance > 0d && localHit.Distance < best)
             {
                 best = localHit.Distance;
                 localHit.Target = obj;

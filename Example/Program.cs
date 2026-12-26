@@ -162,7 +162,7 @@ public static class Program
 
         // ---- 3D 场景：1 坐标单位 = 1 UI offset ----
         var scope = new Scope();
-        scope.Camera.Position = new Vector3(0f, 0f, -520f);
+        scope.Camera.Position = new Vector3d(0f, 0f, -520f);
         scope.Camera.FieldOfView = 55f;
 
         var boxMat = new ScopeMaterial { Color = new RgbaFloat(0.45f, 0.55f, 1f, 1f) };
@@ -220,7 +220,7 @@ public static class Program
             Radius = 70f,
             Material = new ScopeMaterial { Color = new RgbaFloat(1f, 0.55f, 0.35f, 1f) },
         };
-        ball.Position = new Vector3(-210f, 20f, -40f);
+        ball.Position = new Vector3d(-210f, 20f, -40f);
         scope.AddChild(ball);
 
         // 透明对象：不写深度、按到相机的距离排序（垫在背景下可以看出透明叠色）
@@ -234,13 +234,13 @@ public static class Program
                 Transparent = true,
             },
         };
-        glass.Position = new Vector3(210f, -30f, 30f);
+        glass.Position = new Vector3d(210f, -30f, 30f);
         scope.AddChild(glass);
 
         // OBJ 模型（按 g 分组切成子网格，可以按分组名单独指定材质）
         var pyramid = ScopeOBJ.Parse(PyramidObj);
         pyramid.Name = "Pyramid";
-        pyramid.Position = new Vector3(0f, 150f, 40f);
+        pyramid.Position = new Vector3d(0f, 150f, 40f);
         pyramid.Material = new ScopeMaterial { Color = new RgbaFloat(0.6f, 0.9f, 0.5f, 1f) };
         pyramid.SetMaterial("base", new ScopeMaterial { Color = new RgbaFloat(0.35f, 0.5f, 0.3f, 1f) });
         scope.AddChild(pyramid);
@@ -251,7 +251,7 @@ public static class Program
         var cluster = new ScopeContainer
         {
             Name = "Cluster",
-            Position = new Vector3(-150f, 105f, 125f),
+            Position = new Vector3d(-150f, 105f, 125f),
             Material = new ScopeMaterial { Color = new RgbaFloat(0.35f, 0.85f, 0.95f, 1f) },
             Children =
             [
@@ -259,27 +259,27 @@ public static class Program
                 {
                     Name = "ClusterBoxA",
                     Size = new Vector3(46f, 46f, 46f),
-                    Position = new Vector3(-45f, 0f, 0f),
+                    Position = new Vector3d(-45f, 0f, 0f),
                 },
                 new ScopeBox
                 {
                     Name = "ClusterBoxB",
                     Size = new Vector3(30f, 30f, 30f),
-                    Position = new Vector3(45f, -10f, 20f),
+                    Position = new Vector3d(45f, -10f, 20f),
                     Material = new ScopeMaterial { Color = new RgbaFloat(1f, 0.8f, 0.3f, 1f) },
                 },
                 new ScopeBall
                 {
                     Name = "ClusterBall",
                     Radius = 22f,
-                    Position = new Vector3(0f, -46f, 0f),
+                    Position = new Vector3d(0f, -46f, 0f),
                 },
                 new ScopeBox
                 {
                     Name = "ClusterBoxC",
                     Size = new Vector3(24f, 24f, 24f),
-                    Position = new Vector3(0f, 40f, 30f),
-                    Scale = new Vector3(1.6f, 1f, 1f), // 只拉伸自己
+                    Position = new Vector3d(0f, 40f, 30f),
+                    Scale = new Vector3d(1.6f, 1f, 1f), // 只拉伸自己
                 },
             ],
         };
@@ -292,7 +292,7 @@ public static class Program
             CellSize = 80f,
             HalfCells = 12,
             LineWidth = 1.5f,
-            Position = new Vector3(0f, 230f, 0f),
+            Position = new Vector3d(0f, 230f, 0f),
         };
         scope.AddChild(grid);
 
@@ -332,7 +332,7 @@ public static class Program
             {
                 Name = "AxisX",
                 Size = new Vector3(1f, 0.12f, 0.12f),
-                Position = new Vector3(0.5f, 0f, 0f),
+                Position = new Vector3d(0.5f, 0f, 0f),
                 Material = new ScopeMaterial { Color = new RgbaFloat(1f, 0.3f, 0.3f, 1f) },
             }
         );
@@ -341,7 +341,7 @@ public static class Program
             {
                 Name = "AxisY",
                 Size = new Vector3(0.12f, 1f, 0.12f),
-                Position = new Vector3(0f, 0.5f, 0f),
+                Position = new Vector3d(0f, 0.5f, 0f),
                 Material = new ScopeMaterial { Color = new RgbaFloat(0.35f, 1f, 0.4f, 1f) },
             }
         );
@@ -350,7 +350,7 @@ public static class Program
             {
                 Name = "AxisZ",
                 Size = new Vector3(0.12f, 0.12f, 1f),
-                Position = new Vector3(0f, 0f, 0.5f),
+                Position = new Vector3d(0f, 0f, 0.5f),
                 Material = new ScopeMaterial { Color = new RgbaFloat(0.4f, 0.6f, 1f, 1f) },
             }
         );
@@ -474,7 +474,7 @@ public static class Program
         var screen = new ScopeScreen(gpuModule.Device, rendererModule, new Vector2(240f, 150f))
         {
             Name = "Screen",
-            Position = new Vector3(0f, -195f, 40f),
+            Position = new Vector3d(0f, -195f, 40f),
         };
         screen.Root.AddChild(
             new UIBox
@@ -724,10 +724,10 @@ public static class Program
                 if (mouseDelta.LengthSquared() > 250f * 250f)
                     mouseDelta = Vector2.Zero;
 
-                Vector3 rot = camera.Rotation;
-                float yaw = rot.Y + mouseDelta.X * LookSensitivity;
-                float pitch = Math.Clamp(rot.X - mouseDelta.Y * LookSensitivity, -89f, 89f);
-                camera.Rotation = new Vector3(pitch, yaw, 0f);
+                Vector3d rot = camera.Rotation;
+                double yaw = rot.Y + mouseDelta.X * LookSensitivity;
+                double pitch = Math.Clamp(rot.X - mouseDelta.Y * LookSensitivity, -89d, 89d);
+                camera.Rotation = new Vector3d(pitch, yaw, 0d);
             }
 
             // -- WASD 只改水平面（Y 强制为 0）；上下只由 Space / Shift 控制 --
@@ -735,10 +735,10 @@ public static class Program
             if (viewFocused && UIInput.FocusedInput == null)
             {
                 float dtSec = Math.Clamp((float)(dt / 1000.0), 0f, 0.1f);
-                float yawRad = camera.Rotation.Value.Y * (MathF.PI / 180f);
+                double yawRad = camera.Rotation.Value.Y * (Math.PI / 180d);
                 // 相机 yaw=0 时朝 +Z（屏幕里），+X 朝右
-                Vector3 forward = new(MathF.Sin(yawRad), 0f, MathF.Cos(yawRad));
-                Vector3 right = new(MathF.Cos(yawRad), 0f, -MathF.Sin(yawRad));
+                Vector3 forward = new((float)Math.Sin(yawRad), 0f, (float)Math.Cos(yawRad));
+                Vector3 right = new((float)Math.Cos(yawRad), 0f, -(float)Math.Sin(yawRad));
 
                 Vector3 horizontal = Vector3.Zero;
                 if (IsPressed(KeyCode.W))
@@ -759,7 +759,7 @@ public static class Program
 
                 Vector3 move = horizontal + vertical;
                 if (move.LengthSquared() > 1e-6f && dtSec > 0f)
-                    camera.Position += Vector3.Normalize(move) * MoveSpeed * dtSec;
+                    camera.Position += (Vector3d)(Vector3.Normalize(move) * MoveSpeed * dtSec);
             }
 
             // 朝向指示器的相机：旋转跟随主相机，位置放在「主轴原点正前方 D 处」——
@@ -780,12 +780,12 @@ public static class Program
             }
 
             float t = (float)clock.Elapsed.TotalSeconds;
-            boxModel.Rotation = new Vector3(t * 25f, t * 40f, 0f);
-            ball.Position = new Vector3(-210f, 20f + MathF.Sin(t * 1.5f) * 35f, -40f);
-            glass.Rotation = new Vector3(0f, t * 60f, 0f);
-            pyramid.Rotation = new Vector3(0f, t * 30f + 45f, 0f);
+            boxModel.Rotation = new Vector3d(t * 25f, t * 40f, 0f);
+            ball.Position = new Vector3d(-210f, 20f + MathF.Sin(t * 1.5f) * 35f, -40f);
+            glass.Rotation = new Vector3d(0f, t * 60f, 0f);
+            pyramid.Rotation = new Vector3d(0f, t * 30f + 45f, 0f);
             // 容器整组旋转（子对象的位置/朝向都跟着转）
-            cluster.Rotation = new Vector3(0f, t * 55f, t * 18f);
+            cluster.Rotation = new Vector3d(0f, t * 55f, t * 18f);
 
             // 十字准心：每帧用当前指针（UI 空间）做一次拾取，更新屏上的准心位置
             // （不依赖鼠标移动事件：锁光标 / 程序改光标位置时也能跟手）
@@ -811,7 +811,7 @@ public static class Program
             }
 
             // UI 屏：左右摇摆着面向相机；每帧把 UI 子树重画到离屏纹理（必须在主 UI 合成之前）
-            screen.Rotation = new Vector3(0f, MathF.Sin(t * 0.7f) * 28f, 0f);
+            screen.Rotation = new Vector3d(0f, MathF.Sin(t * 0.7f) * 28f, 0f);
             screen.Render();
 
 

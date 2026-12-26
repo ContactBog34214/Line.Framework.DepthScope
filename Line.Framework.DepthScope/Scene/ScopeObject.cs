@@ -31,14 +31,14 @@ public abstract class ScopeObject
 
     #region 变换（DynamicValue：可 SetValue 触发重渲，也可挂 lambda 每帧求值）
 
-    private DynamicValue<Vector3> position = new(Vector3.Zero);
-    private DynamicValue<Vector3> rotation = new(Vector3.Zero);
-    private DynamicValue<Vector3> scale = new(Vector3.One);
+    private DynamicValue<Vector3d> position = new(Vector3d.Zero);
+    private DynamicValue<Vector3d> rotation = new(Vector3d.Zero);
+    private DynamicValue<Vector3d> scale = new(Vector3d.One);
     private DynamicValue<bool> visible = new(true, false);
     private DynamicValue<float> opacity = new(1f);
 
     /// <summary>本地位置（相对父容器原点）。</summary>
-    public DynamicValue<Vector3> Position
+    public DynamicValue<Vector3d> Position
     {
         get => position;
         set
@@ -47,7 +47,7 @@ public abstract class ScopeObject
                 return;
             if (position != null)
                 position.OnChange -= HandleChanged;
-            position = value ?? new(Vector3.Zero);
+            position = value ?? new(Vector3d.Zero);
             position.OnChange += HandleChanged;
             NotifyChanged();
         }
@@ -60,7 +60,7 @@ public abstract class ScopeObject
     /// 先在本地的 X（右）轴上俯仰，再绕世界 Y 轴转向 —— 不会因为转向而带出倾侧。
     /// </para>
     /// </summary>
-    public DynamicValue<Vector3> Rotation
+    public DynamicValue<Vector3d> Rotation
     {
         get => rotation;
         set
@@ -69,14 +69,14 @@ public abstract class ScopeObject
                 return;
             if (rotation != null)
                 rotation.OnChange -= HandleChanged;
-            rotation = value ?? new(Vector3.Zero);
+            rotation = value ?? new(Vector3d.Zero);
             rotation.OnChange += HandleChanged;
             NotifyChanged();
         }
     }
 
     /// <summary>本地缩放（普通倍数，同时作用于自身几何与子对象的位置）。</summary>
-    public DynamicValue<Vector3> Scale
+    public DynamicValue<Vector3d> Scale
     {
         get => scale;
         set
@@ -85,7 +85,7 @@ public abstract class ScopeObject
                 return;
             if (scale != null)
                 scale.OnChange -= HandleChanged;
-            scale = value ?? new(Vector3.One);
+            scale = value ?? new(Vector3d.One);
             scale.OnChange += HandleChanged;
             NotifyChanged();
         }
@@ -150,16 +150,16 @@ public abstract class ScopeObject
 
     private void HandleMaterialChanged(ScopeMaterial m) => NotifyChanged();
 
-    /// <summary>本地 → 父空间的变换矩阵（缩放 → 旋转 → 平移）。</summary>
-    public Matrix4x4 GetLocalMatrix() =>
-        Matrix4x4.CreateScale(scale.Value)
+    /// <summary>本地 → 父空间的变换矩阵（缩放 → 旋转 → 平移，双精度）。</summary>
+    public Matrix4x4d GetLocalMatrix() =>
+        Matrix4x4d.CreateScale(scale.Value)
         * RotationFromEuler(rotation.Value)
-        * Matrix4x4.CreateTranslation(position.Value);
+        * Matrix4x4d.CreateTranslation(position.Value);
 
-    /// <summary>世界矩阵（本地 → 世界：沿父链把各级局部矩阵乘起来）。</summary>
-    public Matrix4x4 GetWorldMatrix()
+    /// <summary>世界矩阵（本地 → 世界：沿父链把各级局部矩阵乘起来，双精度）。</summary>
+    public Matrix4x4d GetWorldMatrix()
     {
-        Matrix4x4 world = GetLocalMatrix();
+        Matrix4x4d world = GetLocalMatrix();
         for (var p = Parent; p != null; p = p.Parent)
             world *= p.GetLocalMatrix();
         return world;
@@ -213,36 +213,36 @@ public abstract class ScopeObject
         if (localVertices.Count == 0)
             return false;
 
-        Vector3 min = boundsMin;
-        Vector3 max = boundsMax;
+        Vector3d min = boundsMin;
+        Vector3d max = boundsMax;
 
         // 退化的轴（例如纯平面）给一点厚度，避免除 0
-        const float Eps = 1e-6f;
+        const double Eps = 1e-6;
         if (max.X - min.X < Eps) { min.X -= Eps; max.X += Eps; }
         if (max.Y - min.Y < Eps) { min.Y -= Eps; max.Y += Eps; }
         if (max.Z - min.Z < Eps) { min.Z -= Eps; max.Z += Eps; }
 
-        Vector3 o = localRay.Origin;
-        Vector3 d = localRay.Direction;
-        float tMin = 0f;
-        float tMax = float.MaxValue;
+        Vector3d o = localRay.Origin;
+        Vector3d d = localRay.Direction;
+        double tMin = 0d;
+        double tMax = double.MaxValue;
 
         for (int a = 0; a < 3; a++)
         {
-            float da = a == 0 ? d.X : a == 1 ? d.Y : d.Z;
-            float oa = a == 0 ? o.X : a == 1 ? o.Y : o.Z;
-            float lo = a == 0 ? min.X : a == 1 ? min.Y : min.Z;
-            float hi = a == 0 ? max.X : a == 1 ? max.Y : max.Z;
+            double da = a == 0 ? d.X : a == 1 ? d.Y : d.Z;
+            double oa = a == 0 ? o.X : a == 1 ? o.Y : o.Z;
+            double lo = a == 0 ? min.X : a == 1 ? min.Y : min.Z;
+            double hi = a == 0 ? max.X : a == 1 ? max.Y : max.Z;
 
-            if (MathF.Abs(da) < 1e-12f)
+            if (Math.Abs(da) < 1e-12)
             {
                 if (oa < lo || oa > hi)
                     return false;
                 continue;
             }
 
-            float t1 = (lo - oa) / da;
-            float t2 = (hi - oa) / da;
+            double t1 = (lo - oa) / da;
+            double t2 = (hi - oa) / da;
             if (t1 > t2)
                 (t1, t2) = (t2, t1);
 
@@ -252,12 +252,12 @@ public abstract class ScopeObject
                 return false;
         }
 
-        if (tMax < 0f)
+        if (tMax < 0d)
             return false;
 
         // 起点在盒内时取较远的出口面（总得给个前进方向上的命中）
-        float t = tMin > 0f ? tMin : tMax;
-        if (t < 0f)
+        double t = tMin > 0d ? tMin : tMax;
+        if (t < 0d)
             return false;
 
         hit = new ScopeHit
@@ -265,7 +265,7 @@ public abstract class ScopeObject
             Target = this,
             Distance = t,
             LocalPoint = o + d * t,
-            WorldPoint = Vector3.Zero, // 世界坐标由 Scope.TryPick 填
+            WorldPoint = Vector3d.Zero, // 世界坐标由 Scope.TryPick 填
             UV = default,
         };
         return true;
@@ -277,12 +277,12 @@ public abstract class ScopeObject
     /// 三向旋转（度）→ 旋转矩阵（行向量约定）：依次绕 X、Y、Z 旋转。
     /// <para>对象与相机共用同一个顺序，避免两处各写一份公式。</para>
     /// </summary>
-    public static Matrix4x4 RotationFromEuler(Vector3 rotationDegrees)
+    public static Matrix4x4d RotationFromEuler(Vector3d rotationDegrees)
     {
-        const float Deg2Rad = MathF.PI / 180f;
-        return Matrix4x4.CreateRotationX(rotationDegrees.X * Deg2Rad)
-            * Matrix4x4.CreateRotationY(rotationDegrees.Y * Deg2Rad)
-            * Matrix4x4.CreateRotationZ(rotationDegrees.Z * Deg2Rad);
+        const double Deg2Rad = Math.PI / 180d;
+        return Matrix4x4d.CreateRotationX(rotationDegrees.X * Deg2Rad)
+            * Matrix4x4d.CreateRotationY(rotationDegrees.Y * Deg2Rad)
+            * Matrix4x4d.CreateRotationZ(rotationDegrees.Z * Deg2Rad);
     }
 
     #endregion
@@ -309,8 +309,8 @@ public abstract class ScopeObject
     private long builtVersion = -1;
     private bool built;
     private ScopeBuildContext lastContext;
-    private Vector3 boundsMin;
-    private Vector3 boundsMax;
+    private Vector3d boundsMin;
+    private Vector3d boundsMax;
 
     /// <summary>
     /// 产出本对象的本地空间顶点。只在内容版本变化（或上下文变了、且 <see cref="DependsOnBuildContext"/> 为 true）时调用。
@@ -349,19 +349,19 @@ public abstract class ScopeObject
         // 本地包围盒由顶点自动求出（没有内容时中心=原点、半径为 0）。
         if (localVertices.Count == 0)
         {
-            boundsMin = Vector3.Zero;
-            boundsMax = Vector3.Zero;
+            boundsMin = Vector3d.Zero;
+            boundsMax = Vector3d.Zero;
             return;
         }
 
         var span = localVertices.Span;
-        Vector3 min = span[0].Position;
-        Vector3 max = span[0].Position;
+        Vector3d min = span[0].Position;
+        Vector3d max = span[0].Position;
         for (int i = 1; i < span.Length; i++)
         {
-            Vector3 p = span[i].Position;
-            min = Vector3.Min(min, p);
-            max = Vector3.Max(max, p);
+            Vector3d p = span[i].Position;
+            min = new Vector3d(Math.Min(min.X, p.X), Math.Min(min.Y, p.Y), Math.Min(min.Z, p.Z));
+            max = new Vector3d(Math.Max(max.X, p.X), Math.Max(max.Y, p.Y), Math.Max(max.Z, p.Z));
         }
         boundsMin = min;
         boundsMax = max;
@@ -371,7 +371,7 @@ public abstract class ScopeObject
     public ReadOnlySpan<ScopeVertex> LocalVertices => localVertices.Span;
 
     /// <summary>本地包围盒中心。</summary>
-    public Vector3 LocalCenter => (boundsMin + boundsMax) * 0.5f;
+    public Vector3d LocalCenter => (boundsMin + boundsMax) * 0.5d;
 
     #endregion
 }

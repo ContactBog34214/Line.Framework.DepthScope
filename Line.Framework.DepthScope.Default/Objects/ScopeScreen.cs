@@ -196,18 +196,18 @@ public sealed class ScopeScreen : ScopeObject
     {
         hit = default;
 
-        float dz = localRay.Direction.Z;
-        if (MathF.Abs(dz) < 1e-9f)
+        double dz = localRay.Direction.Z;
+        if (Math.Abs(dz) < 1e-12)
             return false;
 
-        float t = -localRay.Origin.Z / dz;
-        if (t <= 0f)
+        double t = -localRay.Origin.Z / dz;
+        if (t <= 0d)
             return false;
 
-        Vector3 p = localRay.Origin + localRay.Direction * t;
+        Vector3d p = localRay.Origin + localRay.Direction * t;
         Vector2 sz = size.Value;
-        float hw = sz.X * 0.5f;
-        float hh = sz.Y * 0.5f;
+        double hw = sz.X * 0.5d;
+        double hh = sz.Y * 0.5d;
         if (p.X < -hw || p.X > hw || p.Y < -hh || p.Y > hh)
             return false;
 
@@ -216,7 +216,10 @@ public sealed class ScopeScreen : ScopeObject
             Target = this,
             Distance = t,
             LocalPoint = p,
-            UV = new Vector2((p.X + hw) / MathF.Max(sz.X, 1e-6f), (p.Y + hh) / MathF.Max(sz.Y, 1e-6f)),
+            UV = new Vector2(
+                (float)((p.X + hw) / Math.Max(sz.X, 1e-6d)),
+                (float)((p.Y + hh) / Math.Max(sz.Y, 1e-6d))
+            ),
         };
         return true;
     }
