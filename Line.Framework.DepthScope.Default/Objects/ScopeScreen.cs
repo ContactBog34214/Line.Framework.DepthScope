@@ -184,6 +184,36 @@ public sealed class ScopeScreen : ScopeObject
 
     private void HandleSizeChanged(Vector2 _) => InvalidateContent();
 
+    private DynamicValue<bool> doubleSided = new(false, false);
+
+    /// <summary>
+    /// 是否双面（默认 <c>false</c> = 单面：只画正面、也只从正面能点到）。
+    /// <para>
+    /// <c>false</c>：只渲染正面（朝 -Z，默认相机一侧），背面不画也不可点
+    /// —— 从屏背面点击不会被算作命中（射线继续往后找）。
+    /// </para>
+    /// <para>
+    /// <c>true</c>：背面也渲染（多写一份反向绕序 + 反向法线的 quad），
+    /// 点击两侧都能命中。
+    /// </para>
+    /// </summary>
+    public DynamicValue<bool> DoubleSided
+    {
+        get => doubleSided;
+        set
+        {
+            if (ReferenceEquals(doubleSided, value))
+                return;
+            if (doubleSided != null)
+                doubleSided.OnChange -= HandleDoubleSidedChanged;
+            doubleSided = value ?? new(false, false);
+            doubleSided.OnChange += HandleDoubleSidedChanged;
+            InvalidateContent();
+        }
+    }
+
+    private void HandleDoubleSidedChanged(bool _) => InvalidateContent();
+
     /// <summary>内容依赖 View 的缩放 / 像素尺寸（分辨率随 View 变）。</summary>
     protected override bool DependsOnBuildContext => true;
 
@@ -334,6 +364,10 @@ public sealed class ScopeScreen : ScopeObject
         if (Math.Abs(dz) < 1e-12)
             return false;
 
+        // 单面时只从正面（-Z 侧朝 +Z 看）可点：背面来的射线不算命中，继续往后找
+        if (!doubleSided.Value && dz <= 0d)
+            return false;
+
         double t = -localRay.Origin.Z / dz;
         if (t <= 0d)
             return false;
@@ -377,5 +411,16 @@ public sealed class ScopeScreen : ScopeObject
 
         // 绕序：从 -Z 侧（相机一侧）看逆时针
         writer.Quad(tl, bl, tr, br);
+
+        if (doubleSided.Value)
+        {
+            // 双面：背面再写一份（反向绕序 + 反向法线），从 +Z 侧看也是正面
+            var backNormal = new Vector3(0f, 0f, 1f);
+            var btl = new ScopeVertex(tl.Position, backNormal, white, tl.UV);
+            var bbl = new ScopeVertex(bl.Position, backNormal, white, bl.UV);
+            var btr = new ScopeVertex(tr.Position, backNormal, white, tr.UV);
+            var bbr = new ScopeVertex(br.Position, backNormal, white, br.UV);
+            writer.Quad(btl, btr, bbl, bbr); // 相对正面交换两个顶点（绕序反过来）
+        }
     }
 }
