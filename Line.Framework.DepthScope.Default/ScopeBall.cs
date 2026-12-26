@@ -1,7 +1,7 @@
 using System.Numerics;
 using Line.Framework.Types;
 
-namespace Line.Framework.DepthScope;
+namespace Line.Framework.DepthScope.Objects;
 
 /// <summary>
 /// 球体：UV 球（经纬分段），法线就是归一化后的位置方向。
@@ -55,7 +55,7 @@ public sealed class ScopeBall : ScopeObject
     }
 
     /// <inheritdoc/>
-    protected internal override void BuildContent(IScopeVertexWriter writer)
+    protected override void BuildContent(IScopeVertexWriter writer)
     {
         if (radius <= 0f)
             return;

@@ -1,4 +1,4 @@
-namespace Line.Framework.DepthScope;
+namespace Line.Framework.DepthScope.Objects;
 
 /// <summary>
 /// 已烘好的顶点块：把一组本地空间顶点原样作为内容提交。
@@ -27,7 +27,7 @@ public sealed class ScopeMeshPart : ScopeObject
 
     /// <inheritdoc/>
     /// <remarks>顶点按三角形列表展开（每 3 个一组），末尾不足 3 个的忽略。</remarks>
-    protected internal override void BuildContent(IScopeVertexWriter writer)
+    protected override void BuildContent(IScopeVertexWriter writer)
     {
         for (int i = 0; i + 2 < vertices.Length; i += 3)
             writer.Triangle(vertices[i], vertices[i + 1], vertices[i + 2]);
