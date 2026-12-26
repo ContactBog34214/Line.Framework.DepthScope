@@ -210,7 +210,8 @@ public static class Program
             Position = new Coord2(Vector2.Zero, Vector2.Zero),
             Size = new Coord2(Vector2.Zero, Vector2.One),
             TouchMode = TouchMode.All,
-            ResolutionScale = -1f, // -1 = RGSS（2× 渲染 + 旋转网格 4 点降采样）；0 = 关；正数 = 倍数
+            ResolutionScale = 2f, // 超采样倍率（正数）
+            RGSS = true, // 旋转网格 4 点降采样（按钮切换）
         };
         root.AddChild(view);
 
@@ -294,18 +295,54 @@ public static class Program
         root.AddChild(perfText);
 
         // 输入 ResolutionScale 的输入框：失焦（Esc / 点到别处）时解析文本并应用
-        var scaleInput = new ScaleInput(res, value => view.ResolutionScale = value)
+        var scaleInput = new ScaleInput(res, value =>
+        {
+            if (value > 0f)
+                view.ResolutionScale = value;
+        })
         {
             Name = "ResolutionScaleInput",
             FontId = mono,
             FontSize = 22,
-            Text = "-1",
-            Hint = "ResolutionScale (-1=RGSS, 0=off, N=倍数)",
+            Text = "2",
+            Hint = "ResolutionScale (正数 = 渲染倍率)",
             BackgroundColor = new RgbaFloat(0.12f, 0.13f, 0.18f, 1f),
             Position = new Coord2(new Vector2(140f, 118f), Vector2.Zero),
             Size = new Coord2(new Vector2(320f, 44f), Vector2.Zero),
         };
         root.AddChild(scaleInput);
+
+        // RGSS 开关按钮（文字用单独的 UIText 叠在按钮上）
+        var rgssOnColor = new RgbaFloat(0.2f, 0.45f, 0.3f, 1f);
+        var rgssOffColor = new RgbaFloat(0.22f, 0.25f, 0.36f, 1f);
+        var rgssButton = new UIButton
+        {
+            Name = "RGSSButton",
+            color = view.RGSS ? rgssOnColor : rgssOffColor,
+            Position = new Coord2(new Vector2(470f, 118f), Vector2.Zero),
+            Size = new Coord2(new Vector2(130f, 44f), Vector2.Zero),
+        };
+        var rgssLabel = new UIText(res)
+        {
+            Name = "RGSSButtonLabel",
+            FontId = mono,
+            FontSize = 22,
+            color = new RgbaFloat(0.9f, 0.95f, 1f, 1f),
+            XAlignment = Alignment.Center,
+            YAlignment = Alignment.Center,
+            Text = view.RGSS ? "RGSS: ON" : "RGSS: OFF",
+            Position = new Coord2(new Vector2(470f, 118f), Vector2.Zero),
+            Size = new Coord2(new Vector2(130f, 44f), Vector2.Zero),
+            TouchMode = TouchMode.None,
+        };
+        rgssButton.WhenClick += (_, _) =>
+        {
+            view.RGSS = !view.RGSS;
+            rgssButton.color = view.RGSS ? rgssOnColor : rgssOffColor;
+            rgssLabel.Text = view.RGSS ? "RGSS: ON" : "RGSS: OFF";
+        };
+        root.AddChild(rgssButton);
+        root.AddChild(rgssLabel);
 
         var chart = new PerformanceChart(
             res,

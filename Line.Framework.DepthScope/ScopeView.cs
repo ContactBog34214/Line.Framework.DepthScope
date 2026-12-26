@@ -30,7 +30,7 @@ public sealed class ScopeView : UIContainer
 
     private Scope scope;
     private ScopeCamera camera;
-    private float resolutionScale;
+    private float resolutionScale = 1f;
     private bool rgss;
     private bool continuous;
     private bool dirty = true;
@@ -88,16 +88,26 @@ public sealed class ScopeView : UIContainer
     }
 
     /// <summary>
-    /// 抗锯齿 / 超采样设置：
-    /// <list type="bullet">
-    /// <item><b>负数（约定写 <c>-1</c>）</b>：RGSS —— 以 2× 分辨率渲染，
-    ///       降采样时按旋转网格取 4 个样本（等效 4× 旋转网格超采样）；</item>
-    /// <item><b><c>0</c>（默认）</b>：不启用，1× 渲染；</item>
-    /// <item><b>正数（如 0.5、1、2、3、4…）</b>：按该倍数渲染再降采样回 1×。
-    ///       渲染分辨率取「较长边 × 倍数（向上取整）」，另一边按原宽高比（向上取整）。</item>
-    /// </list>
+    /// 超采样倍率（正数，夹在 0.05..8）：按该倍数渲染再降采样回 1×。
+    /// 渲染分辨率取「较长边 × 倍数（向上取整）」，另一边按原宽高比（向上取整）。
+    /// 是否用 RGSS 见 <see cref="RGSS"/>。
     /// </summary>
-    /// <summary>是否使用 RGSS（旋转网格 4 点）降采样；可与 <see cref="ResolutionScale"/> 的正数倍率叠加使用。</summary>
+    public float ResolutionScale
+    {
+        get => resolutionScale;
+        set
+        {
+            float v = Math.Clamp(value, 0.05f, 8f);
+            if (resolutionScale == v)
+                return;
+            resolutionScale = v;
+            dirty = true;
+        }
+    }
+
+    /// <summary>
+    /// 是否使用 RGSS（旋转网格 4 点）降采样；可与任意 <see cref="ResolutionScale"/> 正数倍率叠加。
+    /// </summary>
     public bool RGSS
     {
         get => rgss;
@@ -106,19 +116,6 @@ public sealed class ScopeView : UIContainer
             if (rgss == value)
                 return;
             rgss = value;
-            dirty = true;
-        }
-    }
-
-    public float ResolutionScale
-    {
-        get => resolutionScale;
-        set
-        {
-            float v = value < 0f ? -1f : value == 0f ? 0f : Math.Clamp(value, 0.05f, 8f);
-            if (resolutionScale == v)
-                return;
-            resolutionScale = v;
             dirty = true;
         }
     }

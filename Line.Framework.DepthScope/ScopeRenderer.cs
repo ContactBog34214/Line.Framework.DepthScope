@@ -211,10 +211,7 @@ public sealed class ScopeRenderer : IDisposable
     /// <param name="scope">场景根</param>
     /// <param name="camera">相机</param>
     /// <param name="pixelSize">视口像素尺寸（= 控件在屏幕上的最终像素大小）</param>
-    /// <param name="resolution">
-    /// 超采样倍率：<c>&gt; 0</c> = 按该倍数渲染再降采样回 1×；
-    /// <c>0</c> = 1×；<c>&lt; 0</c> = RGSS 的简写（等价于倍率 2× 且 <paramref name="rgss"/>=true）。
-    /// </param>
+    /// <param name="resolution">超采样倍率：<c>&gt; 0</c> = 按该倍数渲染再降采样回 1×；其余按 1×。</param>
     /// <param name="rgss">是否使用 RGSS（旋转网格 4 点）降采样；可与任意正数倍率叠加。</param>
     public void Submit(
         Scope scope,
@@ -230,10 +227,9 @@ public sealed class ScopeRenderer : IDisposable
         float outW = MathF.Max(pixelSize.X, 1f);
         float outH = MathF.Max(pixelSize.Y, 1f);
 
-        // RGSS 可以和任意渲染倍率叠加：rgss 打开（或 resolution 写负数这个简写）时
-        // 降采样走旋转网格 4 点；倍率取 resolution（>0 正数），未给倍率时按 2× 渲染。
-        bool rgssMode = rgss || resolution < 0f;
-        float factor = resolution > 0f ? resolution : (rgssMode ? 2f : 1f);
+        // 渲染倍率只看正数（<=0 按 1×）；RGSS 是独立的开关，可与任意倍率叠加。
+        bool rgssMode = rgss;
+        float factor = resolution > 0f ? resolution : 1f;
         Vector2 renderSize = ComputeRenderSize(new Vector2(outW, outH), factor);
 
         // 目标尺寸按 64 像素一档量化：缩放动画不会每帧换纹理。
