@@ -207,6 +207,46 @@ public static class Program
         pyramid.SetMaterial("base", new ScopeMaterial { Color = new RgbaFloat(0.35f, 0.5f, 0.3f, 1f) });
         scope.AddChild(pyramid);
 
+        // ---- ScopeContainer 组合演示：容器把一组子对象当成一个整体来摆 ----
+        // 子对象的位置 / 朝向都相对容器；转容器整组跟着转。
+        // 子对象没显式给 Material 时继承容器的（黄色 BoxB 自己带了材质，不继承）。
+        var cluster = new ScopeContainer
+        {
+            Name = "Cluster",
+            Position = new Vector3(-150f, 105f, 125f),
+            Material = new ScopeMaterial { Color = new RgbaFloat(0.35f, 0.85f, 0.95f, 1f) },
+            Children =
+            [
+                new ScopeBox
+                {
+                    Name = "ClusterBoxA",
+                    Size = new Vector3(46f, 46f, 46f),
+                    Position = new Vector3(-45f, 0f, 0f),
+                },
+                new ScopeBox
+                {
+                    Name = "ClusterBoxB",
+                    Size = new Vector3(30f, 30f, 30f),
+                    Position = new Vector3(45f, -10f, 20f),
+                    Material = new ScopeMaterial { Color = new RgbaFloat(1f, 0.8f, 0.3f, 1f) },
+                },
+                new ScopeBall
+                {
+                    Name = "ClusterBall",
+                    Radius = 22f,
+                    Position = new Vector3(0f, -46f, 0f),
+                },
+                new ScopeBox
+                {
+                    Name = "ClusterBoxC",
+                    Size = new Vector3(24f, 24f, 24f),
+                    Position = new Vector3(0f, 40f, 30f),
+                    Scale = new Vector3(1.6f, 1f, 1f), // 只拉伸自己
+                },
+            ],
+        };
+        scope.AddChild(cluster);
+
         // 地面网格：XZ 平面上的等距线，放到物体下方（世界 +Y 向下）
         var grid = new ScopeGrid
         {
@@ -564,6 +604,8 @@ public static class Program
             ball.Position = new Vector3(-210f, 20f + MathF.Sin(t * 1.5f) * 35f, -40f);
             glass.Rotation = new Vector3(0f, t * 60f, 0f);
             pyramid.Rotation = new Vector3(0f, t * 30f + 45f, 0f);
+            // 容器整组旋转（子对象的位置/朝向都跟着转）
+            cluster.Rotation = new Vector3(0f, t * 55f, t * 18f);
 
             double spent = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             updateMs = updateMs <= 0 ? spent : updateMs * 0.9 + spent * 0.1;

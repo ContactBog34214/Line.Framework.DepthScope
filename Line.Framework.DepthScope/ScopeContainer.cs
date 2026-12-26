@@ -12,8 +12,21 @@ public class ScopeContainer : ScopeObject
 {
     private readonly List<ScopeObject> children = [];
 
-    /// <summary>子对象（顺序 = 绘制/遍历顺序）。</summary>
-    public IReadOnlyList<ScopeObject> Children => children;
+    /// <summary>
+    /// 子对象（顺序 = 绘制/遍历顺序）。运行期增删走 <see cref="AddChild"/> / <see cref="RemoveChild"/>；
+    /// 构造期可以用 <c>Children = [...]</c> 一次性给齐。
+    /// </summary>
+    public IReadOnlyList<ScopeObject> Children
+    {
+        get => children;
+        init
+        {
+            if (value == null)
+                return;
+            foreach (var child in value)
+                AddChild(child);
+        }
+    }
 
     /// <summary>追加子对象（已挂在别的容器下时会先摘下）。</summary>
     public void AddChild(ScopeObject child)
