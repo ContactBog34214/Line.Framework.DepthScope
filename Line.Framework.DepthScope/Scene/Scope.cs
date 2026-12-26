@@ -165,21 +165,29 @@ public sealed class Scope : ScopeContainer
     #endregion
 
     /// <summary>
+    /// 布局管线：从根开始刷新整棵对象树的 <see cref="ScopeObject.WorldMatrix"/>。
+    /// 顶点管线（渲染）与拾取都先走这一步，再读缓存的世界矩阵。
+    /// </summary>
+    public void Layout() => UpdateLayout(Matrix4x4d.Identity);
+
+    /// <summary>
     /// 射线拾取：遍历整棵（可见的）对象树，返回沿射线最近的命中。
+    /// <para>遵守 3D Clip：被裁剪区裁掉的命中点不算命中。</para>
     /// </summary>
     public bool TryPick(ScopeRay worldRay, out ScopeHit hit)
     {
         hit = default;
+        Layout();
         bool found = false;
         double best = double.MaxValue;
-        PickWalk(this, Matrix4x4d.Identity, worldRay, ref found, ref best, ref hit);
+        PickWalk(this, worldRay, default, ref found, ref best, ref hit);
         return found;
     }
 
     private static void PickWalk(
         ScopeObject obj,
-        in Matrix4x4d parentWorld,
         ScopeRay worldRay,
+        ScopeClipVolume inheritedClip,
         ref bool found,
         ref double best,
         ref ScopeHit hit
@@ -188,9 +196,12 @@ public sealed class Scope : ScopeContainer
         if (!obj.Visible)
             return;
 
-        Matrix4x4d world = obj.GetLocalMatrix() * parentWorld;
+        // 容器带 ClipChildren → 裁剪区与本容器的盒求交（世界空间）
+        ScopeClipVolume clip = inheritedClip;
+        if (obj is ScopeContainer container && container.ClipChildren.Value)
+            clip = clip.Intersect(container.LocalClipVolume.Transformed(obj.WorldMatrix));
 
-        if (Matrix4x4d.Invert(world, out var inv))
+        if (Matrix4x4d.Invert(obj.WorldMatrix, out var inv))
         {
             var localRay = new ScopeRay(
                 Vector3d.Transform(worldRay.Origin, inv),
@@ -199,19 +210,23 @@ public sealed class Scope : ScopeContainer
 
             if (obj.TryPick(localRay, out var localHit) && localHit.Distance > 0d && localHit.Distance < best)
             {
-                best = localHit.Distance;
-                localHit.Target = obj;
-                localHit.WorldPoint = worldRay.PointAt(localHit.Distance);
-                hit = localHit;
-                found = true;
+                Vector3d worldPoint = worldRay.PointAt(localHit.Distance);
+                if (clip.Contains(worldPoint))
+                {
+                    best = localHit.Distance;
+                    localHit.Target = obj;
+                    localHit.WorldPoint = worldPoint;
+                    hit = localHit;
+                    found = true;
+                }
             }
         }
 
-        if (obj is ScopeContainer container)
+        if (obj is ScopeContainer childrenOwner)
         {
-            var children = container.Children;
+            var children = childrenOwner.Children;
             for (int i = 0; i < children.Count; i++)
-                PickWalk(children[i], world, worldRay, ref found, ref best, ref hit);
+                PickWalk(children[i], worldRay, clip, ref found, ref best, ref hit);
         }
     }
 }

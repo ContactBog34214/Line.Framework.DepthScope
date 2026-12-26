@@ -165,6 +165,25 @@ public abstract class ScopeObject
         return world;
     }
 
+    #region 布局管线
+
+    /// <summary>
+    /// 最近一次布局（<see cref="UpdateLayout"/>）得到的世界矩阵（本地 → 世界，双精度）。
+    /// <para>
+    /// 渲染（顶点管线）与拾取前由 <c>Scope.Layout()</c> 统一刷新，
+    /// 顶点管线只读这份缓存，不再自己沿父链乘矩阵。
+    /// </para>
+    /// </summary>
+    public Matrix4x4d WorldMatrix { get; private set; } = Matrix4x4d.Identity;
+
+    /// <summary>布局：由父级世界矩阵推出本对象的世界矩阵（容器会被 <c>ScopeContainer</c> 覆写以递归子级）。</summary>
+    internal virtual void UpdateLayout(in Matrix4x4d parentWorld)
+    {
+        WorldMatrix = GetLocalMatrix() * parentWorld;
+    }
+
+    #endregion
+
     #region 焦点
 
     /// <summary>成为焦点（位置焦点：带这次命中的信息）。</summary>

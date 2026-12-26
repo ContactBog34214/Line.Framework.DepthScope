@@ -1,4 +1,5 @@
 using Line.Framework.DepthScope.Graphics;
+using Line.Framework.Types;
 
 namespace Line.Framework.DepthScope.Scene;
 
@@ -73,6 +74,81 @@ public class ScopeContainer : ScopeObject
     /// <inheritdoc/>
     protected override void BuildContent(IScopeVertexWriter writer, ScopeBuildContext context)
     {
-        // 容器自己不带几何：子对象的顶点由合并阶段统一收集。
+        // 容器自己不带几何：子对象的顶点由顶点管线统一收集。
     }
+
+    #region 布局管线（递归子级）
+
+    /// <inheritdoc/>
+    internal override void UpdateLayout(in Matrix4x4d parentWorld)
+    {
+        base.UpdateLayout(parentWorld);
+        var children = this.children;
+        for (int i = 0; i < children.Count; i++)
+            children[i].UpdateLayout(WorldMatrix);
+    }
+
+    #endregion
+
+    #region 裁剪（3D Clip）
+
+    private DynamicValue<bool> clipChildren = new(false, false);
+    private DynamicValue<Vector3d> clipSize = new(Vector3d.Zero);
+
+    /// <summary>
+    /// 是否把子树裁剪到本容器的裁剪盒里（3D 版 <c>UIContainer</c> 的裁剪语义）。
+    /// <para>
+    /// 为 true 时，顶点管线会把超出 <see cref="ClipSize"/> 盒子的三角形<b>剔除 / 截断</b>：
+    /// 完全在外的整片丢弃，被穿过的沿交点裁开并插值法线 / 顶点色 / UV。
+    /// 多层裁剪沿父链取交集（对应 UI 的 <c>inheritedClip</c>）。
+    /// 拾取同样遵守裁剪（被裁掉的像素点不可点）。
+    /// </para>
+    /// </summary>
+    public DynamicValue<bool> ClipChildren
+    {
+        get => clipChildren;
+        set
+        {
+            if (ReferenceEquals(clipChildren, value))
+                return;
+            if (clipChildren != null)
+                clipChildren.OnChange -= HandleChanged;
+            clipChildren = value ?? new(false, false);
+            clipChildren.OnChange += HandleChanged;
+            NotifyChanged();
+        }
+    }
+
+    /// <summary>
+    /// 裁剪盒尺寸（本地轴对齐盒，以本容器原点为中心）。
+    /// <para>任一轴非正 → 裁剪区为空（子树什么都不画）。</para>
+    /// </summary>
+    public DynamicValue<Vector3d> ClipSize
+    {
+        get => clipSize;
+        set
+        {
+            if (ReferenceEquals(clipSize, value))
+                return;
+            if (clipSize != null)
+                clipSize.OnChange -= HandleChanged;
+            clipSize = value ?? new(Vector3d.Zero);
+            clipSize.OnChange += HandleChanged;
+            NotifyChanged();
+        }
+    }
+
+    private void HandleChanged<T>(T _) => NotifyChanged();
+
+    /// <summary>本地空间的裁剪盒（<see cref="ClipSize"/> 换算成凸体裁剪区）。</summary>
+    public ScopeClipVolume LocalClipVolume
+    {
+        get
+        {
+            Vector3d size = clipSize.Value;
+            return ScopeClipVolume.FromBox(Vector3d.Zero, new Vector3d(size.X * 0.5d, size.Y * 0.5d, size.Z * 0.5d));
+        }
+    }
+
+    #endregion
 }
