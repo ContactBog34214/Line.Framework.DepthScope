@@ -5,6 +5,7 @@ using Line.Framework.DepthScope.Input;
 using Line.Framework.DepthScope.Materials;
 using Line.Framework.DepthScope.Scene;
 using Line.Framework.Graphics;
+using Line.Framework.IO;
 using Line.Framework.Types;
 using Line.Framework.UI;
 
@@ -171,13 +172,17 @@ public sealed class ScopeScreen : ScopeObject
     /// 并让内部 UI 子树建好自己的输入处理器（内部树是独立的小世界，输入根传 null）。
     /// <para>需要根 <c>ScopeInputManager</c> 已经接入输入源（<c>ScopeView.ConnectScopeInput</c>）。</para>
     /// </summary>
-    public void EnableInput()
+    /// <param name="inputRoot">
+    /// 内部 UI 子树的输入根（如 <c>InputModule.Legacy</c>）。输入框读修饰键（Ctrl/Shift）与剪贴板
+    /// 需要它；传 <c>null</c> 时内部控件只能收指针与文本，键位处理（成组选择、Home/End 等）不会生效。
+    /// </param>
+    public void EnableInput(IInputRoot inputRoot = null)
     {
         if (inputEnabled)
             return;
         inputEnabled = true;
 
-        root.PropagateRootInput(null);
+        root.PropagateRootInput(inputRoot);
         Input.Manager.RegisterHandler(new ScopeScreenMouseHandler(Input, this));
         Input.Manager.RegisterHandler(new ScopeScreenTouchHandler(Input, this));
         Input.Manager.RegisterHandler(new ScopeScreenKeyboardHandler(Input, this));

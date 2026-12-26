@@ -115,20 +115,27 @@ public static class Program
         app.Dispose();
     }
 
-    /// <summary>从内嵌资源加载一个等宽字体（Cascadia Mono，OFL 许可）。</summary>
+    /// <summary>从内嵌资源加载字体：等宽字体 Cascadia Mono + 中文字体 Noto Sans SC（OFL 许可）。</summary>
     private static void LoadFont(ResourceManager res)
     {
         var assembly = Assembly.GetExecutingAssembly();
-        using var stream = assembly.GetManifestResourceStream("Example.assets.CascadiaMono.ttf");
-        if (stream == null)
+
+        void Load(string resource, string id, string alias)
         {
-            Log.Warning("[Example] Embedded font 'CascadiaMono.ttf' not found.");
-            return;
+            using var stream = assembly.GetManifestResourceStream(resource);
+            if (stream == null)
+            {
+                Log.Warning($"[Example] Embedded font '{resource}' not found.");
+                return;
+            }
+
+            res.Create("Font", id, stream).GetAwaiter().GetResult();
+            res.GetResource<Font>(id).GetAwaiter().GetResult();
+            res.AddAlias(alias, id);
         }
 
-        res.Create("Font", "mono", stream).GetAwaiter().GetResult();
-        res.GetResource<Font>("mono").GetAwaiter().GetResult();
-        res.AddAlias("Cascadia Mono", "mono");
+        Load("Example.assets.CascadiaMono.ttf", "mono", "Cascadia Mono");
+        Load("Example.assets.NotoSansSC.ttf", "cjk", "Noto Sans SC");
     }
 
     private static void BuildUI(
@@ -459,6 +466,9 @@ public static class Program
         };
         root.AddChild(chart);
 
+        // 屏内文字用「等宽 + 中文」字体链（UIText 按字形回退到 Noto Sans SC，中文才显示得出来）
+        var screenFonts = new List<string> { "Cascadia Mono", "Noto Sans SC" };
+
         // ---- 3D 里的 2D UI 屏：ScopeScreen（UI 子树 → 离屏纹理 → 无光照 quad） ----
         // 屏里放一套小 UI 示例：标题、实时 FPS 文本、输入框、按钮、装饰条（设计尺寸 240×150）
         var screen = new ScopeScreen(gpuModule.Device, rendererModule, new Vector2(240f, 150f))
@@ -480,7 +490,7 @@ public static class Program
             new UIText(res)
             {
                 Name = "ScreenTitle",
-                FontId = mono,
+                FontId = screenFonts,
                 FontSize = 22,
                 color = new RgbaFloat(0.95f, 0.85f, 0.55f, 1f),
                 XAlignment = Alignment.Left,
@@ -495,7 +505,7 @@ public static class Program
         var screenText = new UIText(res)
         {
             Name = "ScreenText",
-            FontId = mono,
+            FontId = screenFonts,
             FontSize = 20,
             color = new RgbaFloat(0.75f, 0.9f, 1f, 1f),
             XAlignment = Alignment.Left,
@@ -511,7 +521,7 @@ public static class Program
         var screenInput = new UIInput(res)
         {
                 Name = "ScreenInput",
-                FontId = mono,
+                FontId = screenFonts,
                 FontSize = 18,
                 Text = "hello from 3D screen",
                 Hint = "type here...",
@@ -540,7 +550,7 @@ public static class Program
             new UIText(res)
             {
                 Name = "ScreenButtonText",
-                FontId = mono,
+                FontId = screenFonts,
                 FontSize = 18,
                 color = new RgbaFloat(0.9f, 0.95f, 1f, 1f),
                 XAlignment = Alignment.Center,
@@ -586,7 +596,8 @@ public static class Program
         screen.Root.AddChild(crossH);
         screen.Root.AddChild(crossV);
 
-        screen.EnableInput(); // Scope → Screen 的指针转发（命中 UV → 内部 UI 坐标）
+        // Scope → Screen 的输入转发（鼠标/触摸/键盘）；传入输入根，内部输入框才能读 Ctrl/Shift 与剪贴板
+        screen.EnableInput(inputModule.Legacy);
         scope.AddChild(screen);
 
         // ---- 坐标轴标签（X / Y / Z）：按 gizmo 相机的投影把文字摆到轴尖附近 ----
@@ -720,8 +731,8 @@ public static class Program
             }
 
             // -- WASD 只改水平面（Y 强制为 0）；上下只由 Space / Shift 控制 --
-            // 只有视口在焦点链上时才处理这些按键（输入框聚焦时不抢键）。
-            if (viewFocused)
+            // 只有视口在焦点链上、且没有输入框激活时才处理这些按键（打字时不移动）。
+            if (viewFocused && UIInput.FocusedInput == null)
             {
                 float dtSec = Math.Clamp((float)(dt / 1000.0), 0f, 0.1f);
                 float yawRad = camera.Rotation.Value.Y * (MathF.PI / 180f);
