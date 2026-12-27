@@ -100,10 +100,19 @@ public sealed class ScopeGeometryComposer
     /// <summary>投射阴影的光源在 <see cref="Lights"/> 里的下标（-1 = 没有）。</summary>
     public int ShadowLightIndex { get; private set; } = -1;
 
-    // 本帧几何的世界包围盒（double）—— 给阴影正交矩阵拟合用
+    // 本帧几何的世界包围盒（double）—— 给阴影正交矩阵拟合、相机自适应 far 用
     private Vector3d worldMin;
     private Vector3d worldMax;
     private bool hasWorldBounds;
+
+    /// <summary>本帧是否有几何包围盒（<see cref="WorldMin"/> / <see cref="WorldMax"/> 有效）。</summary>
+    public bool HasWorldBounds => hasWorldBounds;
+
+    /// <summary>本帧几何的世界包围盒最小角。</summary>
+    public Vector3d WorldMin => worldMin;
+
+    /// <summary>本帧几何的世界包围盒最大角。</summary>
+    public Vector3d WorldMax => worldMax;
 
     /// <summary>兜底材质：不透明白色。</summary>
     private static readonly ScopeMaterial FallbackMaterial = new();

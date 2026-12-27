@@ -102,6 +102,15 @@ public sealed class ScopeRenderer : IDisposable
     // ---- SSAO（屏幕空间环境光遮蔽）----
     private readonly IResourceLayout ssaoParamsLayout;
 
+    /// <summary>
+    /// 相机远裁剪面自适应（默认开启）：每帧按「相机到场景几何包围盒最远角」的距离
+    /// 自动决定投影用 far（至少 100，留 15% 余量）。相机再拉远也不会把场景裁出 far 外的「黑洞」，
+    /// 也不用改用户相机自己的 Far 属性（只影响本次渲染用的投影矩阵）。
+    /// </summary>
+    public bool AutoFar { get; set; } = true;
+
+    private float effectiveFar = 10000f;
+
     /// <summary>是否开启 SSAO（默认开启）。</summary>
     public bool SsaoEnabled { get; set; } = true;
 
@@ -660,6 +669,32 @@ public sealed class ScopeRenderer : IDisposable
         // ---- CPU 侧合并（本地顶点 → 世界空间，材质色/不透明度烘进顶点色） ----
         // 传给对象的呈现上下文：View 的缩放 + View 实际渲染像素尺寸 + 该 View 的 UI 上下文
         composer.Compose(scope, camera, new ScopeBuildContext(viewScale, renderSize, viewContext));
+        // 自适应 far：相机到场景几何包围盒最远角的距离 × 1.15（+10 余量），至少 100
+        if (AutoFar && composer.HasWorldBounds)
+        {
+            Vector3d camPos = camera.Position;
+            Vector3d min = composer.WorldMin;
+            Vector3d max = composer.WorldMax;
+            double bestSq = 0d;
+            for (int c = 0; c < 8; c++)
+            {
+                var corner = new Vector3d(
+                    (c & 1) == 0 ? min.X : max.X,
+                    (c & 2) == 0 ? min.Y : max.Y,
+                    (c & 4) == 0 ? min.Z : max.Z
+                );
+                Vector3d d = corner - camPos;
+                double sq = d.LengthSquared();
+                if (sq > bestSq)
+                    bestSq = sq;
+            }
+            effectiveFar = (float)Math.Clamp(Math.Sqrt(bestSq) * 1.15 + 10d, 100d, 1e8);
+        }
+        else
+        {
+            effectiveFar = MathF.Max(camera.Far.Value, 1e-3f);
+        }
+
         var arena = composer.Arena;
         LastVertexCount = arena.Count;
 
@@ -1878,7 +1913,7 @@ public sealed class ScopeRenderer : IDisposable
     private void UpdateFrameUniform(Slot slot, Scope scope, ScopeCamera camera, float viewW, float viewH)
     {
         // 顶点已是相机相对坐标（渲染器在 CPU 侧减去了相机位置），所以矩阵不含相机平移
-        Matrix4x4 vp = camera.GetCameraRelativeViewProjection(new Vector2(viewW, viewH));
+        Matrix4x4 vp = camera.GetCameraRelativeViewProjection(new Vector2(viewW, viewH), effectiveFar);
 
         // 布局（float 下标）：
         //   0..15  mat4 ViewProj
@@ -1941,7 +1976,7 @@ public sealed class ScopeRenderer : IDisposable
         }
 
         // 深度附件用的远裁剪面（线性深度归一化除数）；DepthInfo.y = 阴影法线偏移（世界单位）
-        float farClip = MathF.Max(camera.Far.Value, 1e-3f);
+        float farClip = MathF.Max(effectiveFar, 1e-3f);
         data[104] = farClip;
         data[105] = ShadowNormalBias;
         data[106] = 0f;
@@ -1954,7 +1989,7 @@ public sealed class ScopeRenderer : IDisposable
             MemoryMarshal.CreateSpan(ref invVp, 1)
         );
         invFloats.CopyTo(data[108..124]);
-        Matrix4x4d proj = camera.GetProjectionD(new Vector2(viewW, viewH));
+        Matrix4x4d proj = camera.GetProjectionD(new Vector2(viewW, viewH), effectiveFar);
         data[124] = (float)proj.M33;
         data[125] = (float)proj.M43;
         data[126] = farClip;
@@ -2240,7 +2275,7 @@ public sealed class ScopeRenderer : IDisposable
     {
         EnsureSsrTarget(sceneW, sceneH);
 
-        Matrix4x4 vp = camera.GetCameraRelativeViewProjection(renderSize);
+        Matrix4x4 vp = camera.GetCameraRelativeViewProjection(renderSize, effectiveFar);
         Matrix4x4.Invert(vp, out Matrix4x4 invVp);
 
         Span<float> data = stackalloc float[SsaoUniformBytes / 4];
@@ -2260,10 +2295,10 @@ public sealed class ScopeRenderer : IDisposable
         data[37] = sceneH;
         data[38] = 1f / sceneW;
         data[39] = 1f / sceneH;
-        Matrix4x4d proj = camera.GetProjectionD(renderSize);
+        Matrix4x4d proj = camera.GetProjectionD(renderSize, effectiveFar);
         data[40] = (float)proj.M33;
         data[41] = (float)proj.M43;
-        data[42] = MathF.Max(camera.Far.Value, 1e-3f);
+        data[42] = MathF.Max(effectiveFar, 1e-3f);
         data[43] = 0f;
         ssrParamBuffer.Update(0, MemoryMarshal.AsBytes(data));
 
@@ -2367,7 +2402,7 @@ public sealed class ScopeRenderer : IDisposable
         EnsureSsaoTargets(sceneW, sceneH);
 
         // VP（相机相对）与逆矩阵：用于重建位置 / 把采样点投回屏幕
-        Matrix4x4 vp = camera.GetCameraRelativeViewProjection(renderSize);
+        Matrix4x4 vp = camera.GetCameraRelativeViewProjection(renderSize, effectiveFar);
         Matrix4x4.Invert(vp, out Matrix4x4 invVp);
 
         Span<float> data = stackalloc float[SsaoUniformBytes / 4];
@@ -2388,10 +2423,10 @@ public sealed class ScopeRenderer : IDisposable
         data[39] = 1f / sceneH;
         // 从线性 z 反推 NDC z：ndcZ = M33 + M43 / z —— 必须用「投影矩阵」的值，
         // 不能用 VP 的（相机旋转时 VP 的 M33/M43 混进了旋转，重建位置就全错）
-        Matrix4x4d proj = camera.GetProjectionD(renderSize);
+        Matrix4x4d proj = camera.GetProjectionD(renderSize, effectiveFar);
         data[40] = (float)proj.M33;
         data[41] = (float)proj.M43;
-        data[42] = MathF.Max(camera.Far.Value, 1e-3f);
+        data[42] = MathF.Max(effectiveFar, 1e-3f);
         data[43] = 0f;
         ssaoParamBuffer.Update(0, MemoryMarshal.AsBytes(data));
 
