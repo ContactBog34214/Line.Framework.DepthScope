@@ -59,8 +59,8 @@ public sealed class ScopeRenderer : IDisposable
 
     private const int SlotCountLimit = 2;
 
-    /// <summary>降采样 / 还原 pass 的 UBO：vec4 UvScaleAndStep + vec4 Params + vec4 Bloom。</summary>
-    private const int ResolveUniformBytes = 48;
+    /// <summary>降采样 / 还原 pass 的 UBO：vec4 UvScaleAndStep + vec4 Params + vec4 Bloom + vec4 Flare。</summary>
+    private const int ResolveUniformBytes = 64;
 
     /// <summary>Bloom pass 的 UBO：vec4 Params + vec4 Params2。</summary>
     private const int BloomUniformBytes = 32;
@@ -143,6 +143,19 @@ public sealed class ScopeRenderer : IDisposable
     private IResourceSet ssrParamSet;
     private uint ssrW;
     private uint ssrH;
+
+    /// <summary>是否开启镜头光晕（lens flare，默认开启）。</summary>
+    public bool FlareEnabled { get; set; } = true;
+
+    /// <summary>光晕强度（默认 0.6）。</summary>
+    public float FlareIntensity { get; set; } = 1.0f;
+
+    /// <summary>光晕的高亮阈值（只对超过它的像素产生光晕，默认 0.85）。</summary>
+    public float FlareThreshold { get; set; } = 0.85f;
+
+    private IRenderTarget flareTarget;
+    private uint flareW;
+    private uint flareH;
 
     private IShader ssaoFragmentShader;
     private IPipeline ssaoPipeline;
@@ -229,6 +242,7 @@ public sealed class ScopeRenderer : IDisposable
     private ITexture resolveSceneBloomTex;
     private ITexture resolveSceneAoTex;
     private ITexture resolveSceneSsrTex;
+    private ITexture resolveSceneFlareTex;
     private uint sceneWidth;
     private uint sceneHeight;
     private IGraphicsFence sceneFence; // 上一次提交的 fence：它跑完（还原 pass 读完场景目标）前不能复用场景目标
@@ -339,6 +353,12 @@ public sealed class ScopeRenderer : IDisposable
                     new()
                     {
                         Name = "Ssr",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "Flare",
                         Kind = ResourceKind.TextureSampler,
                         Stages = ShaderStage.Fragment,
                     },
@@ -577,7 +597,8 @@ public sealed class ScopeRenderer : IDisposable
             new Vector2(outW, outH),
             rgssMode,
             bloomOn,
-            SsrEnabled
+            SsrEnabled,
+            FlareEnabled
         );
 
         // ---- 录制 ----
@@ -613,13 +634,18 @@ public sealed class ScopeRenderer : IDisposable
             if (ssrOn)
                 RecordSsrPasses(camera, renderSize, sceneW, sceneH);
 
+            // 1.8) 光晕源：1/4 分辨率高亮提取，供还原 pass 的鬼影/光环采样
+            bool flareOn = FlareEnabled;
+            if (flareOn)
+                RecordFlarePass(sceneW, sceneH);
+
             // 2) 还原 / 降采样 pass → 1× 的直通 alpha 目标
             //    （RGSS 时同一遍里做旋转网格 4 点降采样；Bloom 在这一遍里加回去）
             commandList.SetRenderTarget(slot.StraightTarget);
             commandList.ClearColorTarget(0, new RgbaFloat(0f, 0f, 0f, 0f));
             commandList.SetPipeline(unpremultiplyPipeline);
             commandList.SetViewport(0f, 0f, outW, outH);
-            commandList.SetGraphicsResourceSet(0, GetResolveSceneSet(bloomOn, ssaoOn, ssrOn));
+            commandList.SetGraphicsResourceSet(0, GetResolveSceneSet(bloomOn, ssaoOn, ssrOn, flareOn));
             commandList.SetGraphicsResourceSet(1, slot.ResolveSet);
             commandList.SetVertexBuffer(0, fullscreenQuadBuffer);
             commandList.Draw(6, 1, 0, 0);
@@ -682,7 +708,8 @@ public sealed class ScopeRenderer : IDisposable
         Vector2 outSize,
         bool rgss,
         bool bloomOn,
-        bool ssrOn
+        bool ssrOn,
+        bool flareOn
     )
     {
         float uvScaleX = renderSize.X / sceneWidth;
@@ -706,6 +733,11 @@ public sealed class ScopeRenderer : IDisposable
         data[9] = bloomOn ? 1f : 0f;
         data[10] = ssrOn ? 1f : 0f;
         data[11] = 0f;
+        // vec4 Flare：x = 强度，y = 是否启用
+        data[12] = FlareIntensity;
+        data[13] = flareOn ? 1f : 0f;
+        data[14] = 0f;
+        data[15] = 0f;
 
         slot.ResolveBuffer.Update(0, MemoryMarshal.AsBytes(data));
     }
@@ -1037,6 +1069,12 @@ public sealed class ScopeRenderer : IDisposable
                     new()
                     {
                         Name = "Ssr",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "Flare",
                         Kind = ResourceKind.TextureSampler,
                         Stages = ShaderStage.Fragment,
                     },
@@ -1634,16 +1672,18 @@ public sealed class ScopeRenderer : IDisposable
     }
 
     /// <summary>还原 pass 的 (场景, Bloom) 采样集（Bloom 关闭/目标重建时跟着换）。</summary>
-    private IResourceSet GetResolveSceneSet(bool bloomOn, bool ssaoOn, bool ssrOn)
+    private IResourceSet GetResolveSceneSet(bool bloomOn, bool ssaoOn, bool ssrOn, bool flareOn)
     {
         ITexture bloomTex = bloomOn ? bloomTargetA.ColorTextures[0] : whiteTexture;
         ITexture aoTex = ssaoOn ? aoTargetA.ColorTextures[0] : whiteTexture;
         ITexture ssrTex = ssrOn ? ssrTarget.ColorTextures[0] : whiteTexture;
+        ITexture flareTex = flareOn ? flareTarget.ColorTextures[0] : whiteTexture;
         if (
             resolveSceneSet != null
             && ReferenceEquals(resolveSceneBloomTex, bloomTex)
             && ReferenceEquals(resolveSceneAoTex, aoTex)
             && ReferenceEquals(resolveSceneSsrTex, ssrTex)
+            && ReferenceEquals(resolveSceneFlareTex, flareTex)
         )
             return resolveSceneSet;
 
@@ -1658,12 +1698,14 @@ public sealed class ScopeRenderer : IDisposable
                     ResourceBinding.FromTextureSampler(bloomTex),
                     ResourceBinding.FromTextureSampler(aoTex),
                     ResourceBinding.FromTextureSampler(ssrTex),
+                    ResourceBinding.FromTextureSampler(flareTex),
                 ],
             }
         );
         resolveSceneBloomTex = bloomTex;
         resolveSceneAoTex = aoTex;
         resolveSceneSsrTex = ssrTex;
+        resolveSceneFlareTex = flareTex;
         return resolveSceneSet;
     }
 
@@ -1718,6 +1760,40 @@ public sealed class ScopeRenderer : IDisposable
 
     #endregion
 
+    #region 光晕（Lens Flare）
+
+    /// <summary>确保光晕的高亮源目标（1/4 场景分辨率）就绪。</summary>
+    private void EnsureFlareTarget(uint srcW, uint srcH)
+    {
+        uint w = Math.Max(1u, srcW / 4u);
+        uint h = Math.Max(1u, srcH / 4u);
+        if (flareTarget != null && flareW == w && flareH == h)
+            return;
+
+        Release(flareTarget);
+        flareTarget = null;
+        flareW = w;
+        flareH = h;
+        flareTarget = device.ResourceFactory.CreateRenderTarget(
+            new RenderTargetCreateInfo
+            {
+                Width = w,
+                Height = h,
+                ColorFormats = [PixelFormat.R8G8B8A8UNorm],
+            }
+        );
+    }
+
+    /// <summary>录制光晕源：1/4 分辨率提取超阈值高亮（复用 Bloom 的提取管线与参数缓冲）。</summary>
+    private void RecordFlarePass(uint sceneW, uint sceneH)
+    {
+        EnsureFlareTarget(sceneW, sceneH);
+        UpdateBloomUniform(bloomExtractBuffer, 0f, FlareThreshold, 1f / sceneW, 1f / sceneH);
+        DrawFullscreenBlit(flareTarget, flareW, flareH, sceneBloomSampleSet, bloomExtractSet);
+    }
+
+    #endregion
+
     #region SSR
 
     /// <summary>确保 SSR 的半分辨率反射目标就绪。</summary>
@@ -1727,6 +1803,11 @@ public sealed class ScopeRenderer : IDisposable
         uint h = Math.Max(1u, srcH / 2u);
         if (ssrTarget != null && ssrW == w && ssrH == h)
             return;
+
+        Release(flareTarget);
+        flareTarget = null;
+        flareW = 0;
+        flareH = 0;
 
         Release(ssrTarget);
         Release(ssrTargetB);
@@ -2570,12 +2651,14 @@ layout(set = 0, binding = 0) uniform sampler2D _texture;
 layout(set = 0, binding = 1) uniform sampler2D _bloom;
 layout(set = 0, binding = 2) uniform sampler2D _ssao;
 layout(set = 0, binding = 3) uniform sampler2D _ssr;
+layout(set = 0, binding = 4) uniform sampler2D _flare;
 
 layout(set = 1, binding = 0, std140) uniform Resolve
 {
     vec4 UvScaleAndStep; // xy = 输出 uv → 场景纹理 uv 的缩放，zw = 一个输出像素在场景纹理 uv 里的步长
     vec4 Params;         // x = 模式（0 = 单点，1 = RGSS 4 点）
     vec4 Bloom;          // x = 强度，y = 是否启用 Bloom，z = 是否启用 SSR
+    vec4 Flare;          // x = 强度，y = 是否启用光晕
 };
 
 // 预乘 → 直通：UI 主 pass 是 SrcAlpha 直通混合，拿到预乘纹理会被乘两次而发暗。
@@ -2617,6 +2700,29 @@ void main()
     // Bloom：直通颜色空间里加回溢光（超出 1 的截到 1，保持 LDR 直通输出）
     if (Bloom.y > 0.5)
         c.rgb += texture(_bloom, fsin_UV).rgb * Bloom.x;
+
+    // 光晕（lens flare）：按高亮像素相对屏幕中心的镜像位置采样出彩色鬼影 + 柔光环
+    if (Flare.y > 0.5)
+    {
+        vec2 center = vec2(0.5, 0.5);
+        vec2 d = fsin_UV - center;
+        vec3 fl = vec3(0.0);
+        fl += texture(_flare, center + d * -0.35).rgb * vec3(0.9, 0.6, 0.4) * 0.55;
+        fl += texture(_flare, center + d * 0.25).rgb * vec3(0.4, 0.7, 0.9) * 0.45;
+        fl += texture(_flare, center + d * -0.65).rgb * vec3(0.6, 0.9, 0.5) * 0.40;
+        fl += texture(_flare, center + d * 0.85).rgb * vec3(0.9, 0.5, 0.8) * 0.35;
+        // 柔光环：镜像点周围一圈采样近似圆盘
+        vec2 gv = center + d * -0.18;
+        float r = 0.02;
+        fl += (
+            texture(_flare, gv + vec2(r, 0.0)).rgb +
+            texture(_flare, gv + vec2(-r, 0.0)).rgb +
+            texture(_flare, gv + vec2(0.0, r)).rgb +
+            texture(_flare, gv + vec2(0.0, -r)).rgb
+        ) * vec3(1.0, 0.85, 0.6) * 0.16;
+        c.rgb += fl * Flare.x;
+    }
+
     fsout_Color = vec4(min(c.rgb, vec3(1.0)), c.a);
 }";
 
