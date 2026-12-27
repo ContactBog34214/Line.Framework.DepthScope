@@ -43,8 +43,8 @@ public sealed class ScopeRenderer : IDisposable
     /// </summary>
     private const int FrameUniformBytes = 560;
 
-    /// <summary>SSAO 参数 UBO：mat4 VP(64) + mat4 InvVP(64) + vec4 Params + vec4 Screen + vec4 Proj = 176。</summary>
-    private const int SsaoUniformBytes = 176;
+    /// <summary>SSAO 参数 UBO：mat4 VP + mat4 InvVP + Params + Screen + Proj + CameraFwd = 192。</summary>
+    private const int SsaoUniformBytes = 192;
 
     /// <summary>单颜色附件（RGBA8）的输出格式：Bloom / SSAO 等单目标全屏 pass 用。</summary>
     private static readonly OutputFormatDescription SingleColorOutput = new()
@@ -2405,6 +2405,11 @@ public sealed class ScopeRenderer : IDisposable
         data[41] = (float)proj.M43;
         data[42] = MathF.Max(effectiveFar, 1e-3f);
         data[43] = 0f;
+        Vector3d camFwd = camera.Forward;
+        data[44] = (float)camFwd.X;
+        data[45] = (float)camFwd.Y;
+        data[46] = (float)camFwd.Z;
+        data[47] = 0f;
         ssrParamBuffer.Update(0, MemoryMarshal.AsBytes(data));
 
         commandList.SetRenderTarget(ssrTarget);
@@ -2533,6 +2538,11 @@ public sealed class ScopeRenderer : IDisposable
         data[41] = (float)proj.M43;
         data[42] = MathF.Max(effectiveFar, 1e-3f);
         data[43] = 0f;
+        Vector3d camFwd = camera.Forward;
+        data[44] = (float)camFwd.X;
+        data[45] = (float)camFwd.Y;
+        data[46] = (float)camFwd.Z;
+        data[47] = 0f;
         ssaoParamBuffer.Update(0, MemoryMarshal.AsBytes(data));
 
         // 1) 算 AO（半分辨率）→ aoTargetA
@@ -3638,6 +3648,7 @@ layout(set = 1, binding = 0, std140) uniform SsaoParams
     vec4 Params;   // x = 最大距离, y = 厚度阈值, z = 强度
     vec4 Screen;   // x = 场景宽, y = 场景高, z = 1/宽, w = 1/高
     vec4 Proj;     // x = M33, y = M43, z = 远平面
+    vec4 CameraFwd; // xyz = 相机朝向（视线深度 = dot(相机相对位置, xyz)）
 };
 
 float DecodeDepth(vec3 c)
@@ -3709,7 +3720,8 @@ void main()
         prevT = t;
         t += stepScale * (1.0 + float(i) * 0.22);
         vec3 ray = start + R * t;
-        if (ray.z >= Proj.z)
+        float rayViewZ = dot(ray, CameraFwd.xyz);
+        if (rayViewZ >= Proj.z)
             break;
 
         vec4 clip = VP * vec4(ray, 1.0);
@@ -3720,7 +3732,8 @@ void main()
             break;
 
         float sz = SampleLinearZ(suv);
-        float diff = ray.z - sz;
+        // 射线点的视线深度（深度附件存的是视图空间 z）
+        float diff = rayViewZ - sz;
         // 命中判定：
         //   1) 穿越：上一步在表面前（diff <= 0）这一步到表后（diff > 0）—— 大步进也不漏
         //   2) 薄层容差：diff 落在 (0, thickness) 内（起点本就在薄层里）
@@ -3745,7 +3758,7 @@ void main()
                 if (muv.x <= 0.0 || muv.x >= 1.0 || muv.y <= 0.0 || muv.y >= 1.0)
                     break;
                 float msz = SampleLinearZ(muv);
-                if (mray.z - msz > 0.0)
+                if (dot(mray, CameraFwd.xyz) - msz > 0.0)
                 {
                     hi = mid;
                     hitUv = muv;
@@ -3784,6 +3797,7 @@ layout(set = 1, binding = 0, std140) uniform SsaoParams
     vec4 Params;   // x = 半径(世界单位), y = 深度偏移, z = 强度, w = 对比度(pow)
     vec4 Screen;   // x = 场景宽, y = 场景高, z = 1/宽, w = 1/高
     vec4 Proj;     // x = M33, y = M43, z = 远平面
+    vec4 CameraFwd; // xyz = 相机朝向（视线深度 = dot(相机相对位置, xyz)）
 };
 
 float DecodeDepth(vec3 c)
@@ -3871,9 +3885,11 @@ void main()
             continue;
 
         float sz = SampleLinearZ(suv);
+        // 比较统一用视线深度（存的是视图空间 z；相机旋转后世界 z 不等于视线深度）
+        float spZ = dot(sp, CameraFwd.xyz);
         // 遮挡体（场景表面）比采样点更靠近相机 → 计入遮蔽；
         // 但要按「深度差 vs 半径」做范围衰减，否则远处物体的深度差会制造大块光晕
-        float diff = sp.z - sz;
+        float diff = spZ - sz;
         if (diff > depthBias)
         {
             float rc = clamp(radius / max(abs(diff), 1e-3), 0.0, 1.0);
