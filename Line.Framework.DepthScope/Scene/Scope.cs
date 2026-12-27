@@ -64,50 +64,8 @@ public sealed class Scope : ScopeContainer
     /// <summary>参与着色的最大光源数。</summary>
     public const int MaxLights = 8;
 
-    private readonly List<ScopeLight> lights = [];
-
-    /// <summary>
-    /// 光源列表（按顺序取前 <see cref="MaxLights"/> 盏参与着色）。
-    /// <para>
-    /// 为空时退回兼容旧行为的单盏方向光（用 <see cref="LightDirection"/>，
-    /// 强度 = 1 - <see cref="AmbientLight"/>，效果和以前一致）。
-    /// </para>
-    /// </summary>
-    public IReadOnlyList<ScopeLight> Lights => lights;
-
-    /// <summary>加一盏光源（参数变化会自动让 Scope 版本号 +1）。</summary>
-    public void AddLight(ScopeLight light)
-    {
-        ArgumentNullException.ThrowIfNull(light);
-        if (lights.Contains(light))
-            return;
-        lights.Add(light);
-        light.Changed += HandleLightChanged;
-        version++;
-    }
-
-    /// <summary>移除一盏光源。</summary>
-    public bool RemoveLight(ScopeLight light)
-    {
-        if (light == null || !lights.Remove(light))
-            return false;
-        light.Changed -= HandleLightChanged;
-        version++;
-        return true;
-    }
-
-    /// <summary>清空光源（回到兼容旧行为的默认方向光）。</summary>
-    public void ClearLights()
-    {
-        if (lights.Count == 0)
-            return;
-        foreach (var l in lights)
-            l.Changed -= HandleLightChanged;
-        lights.Clear();
-        version++;
-    }
-
-    private void HandleLightChanged(ScopeLight _) => version++;
+    // 光源就是树里的 ScopeLight 节点（AddChild 进容器 / Scope），
+    // 合并阶段遍历对象树时顺手收集 —— 这里不再维护单独的光源列表。
 
     private void HandleChanged<T>(T _) => version++;
 

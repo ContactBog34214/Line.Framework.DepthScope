@@ -29,6 +29,24 @@ public struct ScopeBatch
 }
 
 /// <summary>
+/// 遍历对象树时收集到的光源（已完成世界变换的相机相对数据，供渲染器写进帧 UBO）。
+/// </summary>
+public struct ScopeResolvedLight
+{
+    /// <summary>true = 点光（<see cref="PositionOrDirection"/> 是相机相对位置）；false = 方向光（指向光源的方向）。</summary>
+    public bool IsPoint;
+
+    /// <summary>点光：相机相对位置；方向光：指向光源的世界方向（已归一化）。</summary>
+    public Vector3d PositionOrDirection;
+
+    /// <summary>颜色 × 强度。</summary>
+    public Vector3 Color;
+
+    /// <summary>点光的照射半径。</summary>
+    public float Range;
+}
+
+/// <summary>
 /// 顶点管线：把 <see cref="Scope"/> 的对象树合并成一段可上 GPU 的顶点流。
 /// <para>
 /// 流程（对应 UI 的容器合成：布局 → 顶点 → 裁剪）：
@@ -52,7 +70,14 @@ public sealed class ScopeGeometryComposer
     private readonly List<ScopeBatch> opaqueBatches = [];
     private readonly List<ScopeBatch> transparentBatches = [];
     private readonly ScopeVertexSink arena = new();
+    private readonly List<ScopeResolvedLight> lights = [];
     private int batchOrder;
+
+    /// <summary>
+    /// 本次合并遍历收集到的光源（最多 <see cref="Scope.MaxLights"/> 盏，世界变换已应用、点光位置已是相机相对）。
+    /// <para>光源是树里的 <see cref="ScopeLight"/> 节点：和顶点一样吃布局管线的世界变换。</para>
+    /// </summary>
+    public IReadOnlyList<ScopeResolvedLight> Lights => lights;
 
     /// <summary>兜底材质：不透明白色。</summary>
     private static readonly ScopeMaterial FallbackMaterial = new();
@@ -82,6 +107,7 @@ public sealed class ScopeGeometryComposer
         opaqueBatches.Clear();
         transparentBatches.Clear();
         arena.Clear();
+        lights.Clear();
         batchOrder = 0;
 
         scope.Layout();
@@ -128,6 +154,13 @@ public sealed class ScopeGeometryComposer
             return;
 
         Matrix4x4d world = obj.WorldMatrix;
+
+        // 光源节点：不产出几何，只把世界变换后的位置/方向收进光源表（和顶点同一条遍历）
+        if (obj is ScopeLight scopeLight)
+        {
+            CollectLight(scopeLight, world, cameraPos);
+            return;
+        }
 
         // 3D Clip：容器的裁剪盒在容器本地空间，变换到顶点输出空间（相机相对世界）后与祖先求交
         ScopeClipVolume clip = inheritedClip;
@@ -256,6 +289,48 @@ public sealed class ScopeGeometryComposer
         }
 
         Flush();
+    }
+
+    /// <summary>把一盏光源节点按世界矩阵换算成着色用数据（点光位置转成相机相对）。</summary>
+    private void CollectLight(ScopeLight light, in Matrix4x4d world, Vector3d cameraPos)
+    {
+        if (lights.Count >= Scope.MaxLights)
+            return;
+
+        RgbaFloat c = light.Color;
+        float intensity = MathF.Max(0f, light.Intensity);
+        var color = new Vector3(c.R, c.G, c.B) * intensity;
+
+        if (light.Type == ScopeLightType.Point)
+        {
+            // 点光位置 = 节点原点经世界变换（含所有父级变换）
+            var worldPos = new Vector3d(world.M41, world.M42, world.M43);
+            lights.Add(
+                new ScopeResolvedLight
+                {
+                    IsPoint = true,
+                    PositionOrDirection = worldPos - cameraPos,
+                    Color = color,
+                    Range = MathF.Max(light.Range, 1e-3f),
+                }
+            );
+        }
+        else
+        {
+            // 方向光方向 = 本地方向经世界矩阵的法线变换并归一化
+            Vector3d dir = Vector3d.TransformNormal(light.Direction.Value, world).Normalized();
+            if (dir.LengthSquared() < 1e-12)
+                dir = new Vector3d(0f, -1f, 0f);
+            lights.Add(
+                new ScopeResolvedLight
+                {
+                    IsPoint = false,
+                    PositionOrDirection = dir,
+                    Color = color,
+                    Range = 0f,
+                }
+            );
+        }
     }
 
     /// <summary>翻转一条边的朝向：法线取反（位置 / 颜色 / UV 不动）。</summary>

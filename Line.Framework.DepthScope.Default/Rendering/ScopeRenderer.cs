@@ -988,9 +988,8 @@ public sealed class ScopeRenderer : IDisposable
         vpFloats.CopyTo(data[..16]);
 
         float ambient = Math.Clamp(scope.AmbientLight, 0f, 1f);
-        IReadOnlyList<ScopeLight> lights = scope.Lights;
+        IReadOnlyList<ScopeResolvedLight> lights = composer.Lights;
         int count = Math.Min(lights.Count, FrameMaxLights);
-        Vector3d cameraPos = camera.Position;
 
         if (count == 0)
         {
@@ -1005,39 +1004,18 @@ public sealed class ScopeRenderer : IDisposable
         }
         else
         {
-            int written = 0;
-            for (int i = 0; i < lights.Count && written < FrameMaxLights; i++)
+            for (int i = 0; i < count; i++)
             {
-                ScopeLight light = lights[i];
-                if (light == null)
-                    continue;
-
-                RgbaFloat c = light.Color;
-                float intensity = MathF.Max(0f, light.Intensity);
-                var color = new Vector3(c.R, c.G, c.B) * intensity;
-
-                if (light.Type == ScopeLightType.Point)
-                {
-                    Vector3d rel = light.Position.Value - cameraPos;
-                    WriteLight(
-                        data,
-                        written,
-                        rel,
-                        isPoint: true,
-                        color,
-                        MathF.Max(light.Range, 1e-3f)
-                    );
-                }
-                else
-                {
-                    Vector3d dir = light.Direction.Value.Normalized();
-                    if (dir.LengthSquared() < 1e-12)
-                        dir = new Vector3d(0f, -1f, 0f);
-                    WriteLight(data, written, dir, isPoint: false, color, 0f);
-                }
-                written++;
+                ScopeResolvedLight light = lights[i];
+                WriteLight(
+                    data,
+                    i,
+                    light.PositionOrDirection,
+                    light.IsPoint,
+                    light.Color,
+                    light.Range
+                );
             }
-            count = written;
         }
 
         data[16] = ambient;

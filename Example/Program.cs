@@ -180,8 +180,8 @@ public static class Program
             Intensity = 4f,
             Range = 420f,
         };
-        scope.AddLight(sunLight);
-        scope.AddLight(lampLight);
+        scope.AddChild(sunLight);
+        scope.AddChild(lampLight);
 
         var boxMat = new ScopeMaterial
         {
