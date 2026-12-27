@@ -37,9 +37,12 @@ public sealed class ScopeRenderer : IDisposable
 {
     /// <summary>
     /// 帧 UBO 大小：mat4 ViewProj(64) + vec4 AmbientInfo(16) + vec4 LightPos[8](128)
-    /// + vec4 LightColor[8](128) = 336。
+    /// + vec4 LightColor[8](128) + mat4 ShadowMatrix(64) + vec4 ShadowParams(16) = 416。
     /// </summary>
-    private const int FrameUniformBytes = 336;
+    private const int FrameUniformBytes = 416;
+
+    /// <summary>阴影贴图边长（2048²）。</summary>
+    private const uint ShadowMapSize = 2048;
 
     /// <summary>着色器里支持的最大光源数（与 Scope.MaxLights 一致）。</summary>
     private const int FrameMaxLights = 8;
@@ -54,6 +57,19 @@ public sealed class ScopeRenderer : IDisposable
     private readonly IResourceLayout frameLayout;
     private readonly IResourceLayout sampleLayout;
     private readonly IResourceLayout resolveSampleLayout;
+    private readonly IResourceLayout shadowLayout;
+    private readonly ISampler shadowSampler;
+
+    // ---- 阴影贴图 pass（首次需要时创建）----
+    private IRenderTarget shadowTarget;
+    private IResourceSet shadowSet;
+    private IResourceSet shadowFallbackSet; // 还没启用阴影时 shader 也要绑一张
+    private IDeviceBuffer shadowFrameBuffer;
+    private IResourceSet shadowFrameSet;
+    private IPipeline shadowPipeline;
+    private IShader shadowVertexShader;
+    private IShader shadowFragmentShader;
+    private VertexLayoutDescription meshVertexLayout;
     private readonly IResourceLayout resolveLayout;
     private IResourceLayout resolveShaderHintLayout;
     private readonly int bufferCount;
@@ -207,6 +223,35 @@ public sealed class ScopeRenderer : IDisposable
             }
         );
 
+        // 阴影贴图采样：打包深度的 3 个字节不能被插值，用最近邻 + Clamp
+        shadowSampler = factory.CreateSampler(
+            new SamplerCreateInfo
+            {
+                MinFilter = SampleFilter.Nearest,
+                MagFilter = SampleFilter.Nearest,
+                MipmapMode = MipmapMode.Nearest,
+                AddressU = SamplerAddressMode.Clamp,
+                AddressV = SamplerAddressMode.Clamp,
+                AddressW = SamplerAddressMode.Clamp,
+                MaxLod = 0,
+            }
+        );
+
+        shadowLayout = factory.CreateResourceLayout(
+            new ResourceLayoutCreateInfo
+            {
+                Elements =
+                [
+                    new()
+                    {
+                        Name = "ShadowMap",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                ],
+            }
+        );
+
         resolveLayout = factory.CreateResourceLayout(
             new ResourceLayoutCreateInfo
             {
@@ -344,6 +389,9 @@ public sealed class ScopeRenderer : IDisposable
             slot.VertexBuffer.Update(0, MemoryMarshal.AsBytes(arena.Span));
         }
 
+        if (composer.HasShadowMap && hasGeometry)
+            EnsureShadowResources();
+
         // ---- 更新 UBO ----
         UpdateFrameUniform(slot, scope, camera, renderSize.X, renderSize.Y);
         UpdateResolveUniform(slot, renderSize, new Vector2(outW, outH), rgssMode);
@@ -353,6 +401,10 @@ public sealed class ScopeRenderer : IDisposable
 
         using (commandList.Record())
         {
+            // 0) 阴影 pass：从光源方向把不透明几何画进阴影贴图（颜色目标里存打包的深度）
+            if (composer.HasShadowMap && hasGeometry && shadowPipeline != null)
+                RecordShadowPass(slot);
+
             // 1) 3D pass → 场景目标（颜色 + 深度），视口 = 渲染分辨率（可能是 2× / N×）
             commandList.SetRenderTarget(sceneTarget);
             commandList.ClearColorTarget(0, new RgbaFloat(0f, 0f, 0f, 0f));
@@ -455,8 +507,9 @@ public sealed class ScopeRenderer : IDisposable
 
         commandList.SetPipeline(pipeline);
         commandList.SetViewport(0f, 0f, renderSize.X, renderSize.Y);
-        // set 1 = 帧 UBO；set 0 = 贴图（采样器布局必须是第 0 个 —— SDL3 把 slot 直接当采样器槽位）
+        // set 1 = 帧 UBO；set 2 = 阴影贴图；set 0 = 贴图（采样器布局必须是第 3 个以外的最前——见布局顺序约定）
         commandList.SetGraphicsResourceSet(1, slot.FrameSet);
+        commandList.SetGraphicsResourceSet(2, shadowSet ?? shadowFallbackSet);
         commandList.SetVertexBuffer(0, slot.VertexBuffer);
 
         IResourceSet current = null;
@@ -687,6 +740,12 @@ public sealed class ScopeRenderer : IDisposable
                     },
                     new()
                     {
+                        Name = "ShadowMap",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
                         Name = "Frame",
                         Kind = ResourceKind.UniformBuffer,
                         Stages = ShaderStage.Vertex | ShaderStage.Fragment,
@@ -753,7 +812,7 @@ public sealed class ScopeRenderer : IDisposable
             }
         );
 
-        var meshLayout = new VertexLayoutDescription
+        meshVertexLayout = new VertexLayoutDescription
         {
             Attributes =
             [
@@ -826,7 +885,7 @@ public sealed class ScopeRenderer : IDisposable
                 PrimitiveTopology = PrimitiveTopology.TriangleList,
                 ShaderSet = new()
                 {
-                    VertexLayouts = [meshLayout],
+                    VertexLayouts = [meshVertexLayout],
                     Shaders = [meshVertexShader, meshFragmentShader],
                 },
                 Outputs = sceneTarget.OutputFormat,
@@ -838,7 +897,7 @@ public sealed class ScopeRenderer : IDisposable
             new PipelineCreateInfo
             {
                 Mode = MeshDescription(BlendStateDescription.SingleDisabled, depthOpaque),
-                ResourceLayouts = [sampleLayout, frameLayout],
+                ResourceLayouts = [sampleLayout, frameLayout, shadowLayout],
             }
         );
 
@@ -846,7 +905,7 @@ public sealed class ScopeRenderer : IDisposable
             new PipelineCreateInfo
             {
                 Mode = MeshDescription(premultipliedBlend, depthTransparent),
-                ResourceLayouts = [sampleLayout, frameLayout],
+                ResourceLayouts = [sampleLayout, frameLayout, shadowLayout],
             }
         );
 
@@ -863,6 +922,15 @@ public sealed class ScopeRenderer : IDisposable
             }
         );
         whiteTexture.Update(new byte[] { 255, 255, 255, 255 });
+
+        // 还没启用阴影时的兜底资源集（shader 里总是声明了 _shadowMap 采样器）
+        shadowFallbackSet = factory.CreateResourceSet(
+            new ResourceSetCreateInfo
+            {
+                Layout = shadowLayout,
+                Bindings = [ResourceBinding.FromTextureSampler(whiteTexture, shadowSampler)],
+            }
+        );
 
         // 1x1 平坦法线纹理：切线空间 (0, 0, 1) 编码成 (128, 128, 255)
         flatNormalTexture = factory.CreateTexture(
@@ -1023,7 +1091,169 @@ public sealed class ScopeRenderer : IDisposable
         data[18] = 0f;
         data[19] = 0f;
 
+        // 阴影：矩阵 84..99，参数 100..103（x=启用, y=深度偏移, z=光源下标, w=贴图 texel 大小）
+        if (composer.HasShadowMap)
+        {
+            Matrix4x4 sm = composer.ShadowMatrix;
+            var smFloats = MemoryMarshal.Cast<Matrix4x4, float>(
+                MemoryMarshal.CreateSpan(ref sm, 1)
+            );
+            smFloats.CopyTo(data[84..100]);
+            data[100] = 1f;
+            data[101] = composer.ShadowBias;
+            data[102] = composer.ShadowLightIndex;
+            data[103] = 1f / ShadowMapSize;
+        }
+
         slot.FrameBuffer.Update(0, MemoryMarshal.AsBytes(data));
+    }
+
+    #endregion
+
+    #region 阴影贴图
+
+    /// <summary>首次需要阴影时创建：阴影目标（RGBA8 打包深度）、管线、UBO、资源集。</summary>
+    private void EnsureShadowResources()
+    {
+        if (shadowPipeline != null)
+            return;
+
+        var factory = device.ResourceFactory;
+
+        shadowTarget = factory.CreateRenderTarget(
+            new RenderTargetCreateInfo
+            {
+                Width = ShadowMapSize,
+                Height = ShadowMapSize,
+                ColorFormats = [PixelFormat.R8G8B8A8UNorm],
+            }
+        );
+        shadowSet = factory.CreateResourceSet(
+            new ResourceSetCreateInfo
+            {
+                Layout = shadowLayout,
+                Bindings =
+                [
+                    ResourceBinding.FromTextureSampler(
+                        shadowTarget.ColorTextures[0],
+                        shadowSampler
+                    ),
+                ],
+            }
+        );
+
+        shadowFrameBuffer = factory.CreateBuffer(
+            new BufferCreateInfo
+            {
+                SizeInBytes = FrameUniformBytes,
+                Usage = BufferUsage.Uniform | BufferUsage.Dynamic,
+            }
+        );
+        shadowFrameSet = factory.CreateResourceSet(
+            new ResourceSetCreateInfo
+            {
+                Layout = frameLayout,
+                Bindings = [ResourceBinding.FromBuffer(shadowFrameBuffer)],
+            }
+        );
+
+        var hintLayout = factory.CreateResourceLayout(
+            new ResourceLayoutCreateInfo
+            {
+                Elements =
+                [
+                    new()
+                    {
+                        Name = "Frame",
+                        Kind = ResourceKind.UniformBuffer,
+                        Stages = ShaderStage.Vertex,
+                        SizeInBytes = FrameUniformBytes,
+                    },
+                ],
+            }
+        );
+        shadowVertexShader = factory.CreateShader(
+            new ShaderCreateInfo
+            {
+                Stage = ShaderStage.Vertex,
+                Bytes = Encoding.UTF8.GetBytes(ShadowVertexCode),
+                EntryPoint = "main",
+                ResourceLayout = hintLayout,
+            }
+        );
+        shadowFragmentShader = factory.CreateShader(
+            new ShaderCreateInfo
+            {
+                Stage = ShaderStage.Fragment,
+                Bytes = Encoding.UTF8.GetBytes(ShadowFragmentCode),
+                EntryPoint = "main",
+            }
+        );
+
+        shadowPipeline = factory.CreatePipeline(
+            new PipelineCreateInfo
+            {
+                Mode = new GraphicsDescription
+                {
+                    RasterizerState = new RasterizerStateDescription
+                    {
+                        CullMode = FaceCullMode.Back,
+                        FillMode = PolygonFillMode.Solid,
+                        FrontFace = FrontFace.CounterClockwise,
+                        DepthClipEnabled = false,
+                        ScissorTestEnabled = true,
+                    },
+                    PrimitiveTopology = PrimitiveTopology.TriangleList,
+                    ShaderSet = new()
+                    {
+                        VertexLayouts = [meshVertexLayout],
+                        Shaders = [shadowVertexShader, shadowFragmentShader],
+                    },
+                    Outputs = shadowTarget.OutputFormat,
+                    BlendState = BlendStateDescription.SingleDisabled,
+                    DepthStencilState = new DepthStencilStateDescription
+                    {
+                        DepthTestEnabled = false,
+                        DepthWriteEnabled = false,
+                    },
+                },
+                ResourceLayouts = [frameLayout],
+            }
+        );
+    }
+
+    /// <summary>把阴影矩阵写进阴影 pass 的帧 UBO（ViewProj 槽位 = 相机相对 → 阴影裁剪）。</summary>
+    private void UpdateShadowFrameUniform()
+    {
+        Span<float> data = stackalloc float[FrameUniformBytes / 4];
+        data.Clear();
+        Matrix4x4 sm = composer.ShadowMatrix;
+        var smFloats = MemoryMarshal.Cast<Matrix4x4, float>(MemoryMarshal.CreateSpan(ref sm, 1));
+        smFloats.CopyTo(data[..16]);
+        shadowFrameBuffer.Update(0, MemoryMarshal.AsBytes(data));
+    }
+
+    /// <summary>录制阴影 pass：清成白色（解码深度 = 1 = 最远），画不透明批次的顶点。</summary>
+    private void RecordShadowPass(Slot slot)
+    {
+        UpdateShadowFrameUniform();
+
+        commandList.SetRenderTarget(shadowTarget);
+        commandList.ClearColorTarget(0, new RgbaFloat(1f, 1f, 1f, 1f));
+        commandList.SetPipeline(shadowPipeline);
+        commandList.SetViewport(0f, 0f, ShadowMapSize, ShadowMapSize);
+        commandList.SetGraphicsResourceSet(0, shadowFrameSet);
+        commandList.SetVertexBuffer(0, slot.VertexBuffer);
+
+        var batches = composer.OpaqueBatches;
+        for (int i = 0; i < batches.Count; i++)
+        {
+            var b = batches[i];
+            int count = b.Count - b.Count % 3;
+            if (count <= 0)
+                continue;
+            commandList.Draw((uint)count, 1, (uint)b.Start, 0);
+        }
     }
 
     /// <summary>把一盏光源写进帧 UBO 的对应槽位。</summary>
@@ -1120,6 +1350,23 @@ public sealed class ScopeRenderer : IDisposable
         foreach (var set in textureSets.Values)
             Release(set);
         textureSets.Clear();
+        Release(shadowSet);
+        Release(shadowFallbackSet);
+        Release(shadowFrameSet);
+        Release(shadowFrameBuffer);
+        Release(shadowTarget);
+        Release(shadowPipeline);
+        Release(shadowVertexShader);
+        Release(shadowFragmentShader);
+        shadowSet = null;
+        shadowFallbackSet = null;
+        shadowFrameSet = null;
+        shadowFrameBuffer = null;
+        shadowTarget = null;
+        shadowPipeline = null;
+        shadowVertexShader = null;
+        shadowFragmentShader = null;
+
         Release(whiteTextureSet);
         Release(whiteTexture);
         Release(flatNormalTexture);
@@ -1141,6 +1388,8 @@ public sealed class ScopeRenderer : IDisposable
         Release(meshVertexShader);
         Release(sampleLayout);
         Release(resolveSampleLayout);
+        Release(shadowLayout);
+        Release(shadowSampler);
         Release(resolveLayout);
         Release(resolveShaderHintLayout);
         Release(frameLayout);
@@ -1183,6 +1432,8 @@ layout(set = 1, binding = 0, std140) uniform Frame
     vec4 AmbientInfo;      // x = 环境光强度, y = 光源数
     vec4 LightPos[8];      // xyz = 相机相对位置(点光)/指向光源方向(方向光), w = 类型(0 方向, 1 点)
     vec4 LightColor[8];    // rgb = 颜色×强度, w = Range(点光)
+    mat4 ShadowMatrix;     // 相机相对位置 → 阴影正交裁剪空间
+    vec4 ShadowParams;     // x = 启用, y = 深度偏移, z = 投射阴影的光源下标, w = 贴图 texel 大小
 };
 
 void main()
@@ -1210,13 +1461,34 @@ layout(location = 0) out vec4 fsout_Color;
 layout(set = 0, binding = 0) uniform sampler2D _texture;
 layout(set = 0, binding = 1) uniform sampler2D _normalTexture;
 
+layout(set = 2, binding = 0) uniform sampler2D _shadowMap;
+
 layout(set = 1, binding = 0, std140) uniform Frame
 {
     mat4 ViewProj;
     vec4 AmbientInfo;
     vec4 LightPos[8];
     vec4 LightColor[8];
+    mat4 ShadowMatrix;
+    vec4 ShadowParams;
 };
+
+// 阴影贴图里存的是打包的 24 位深度（R 高 8 位、G 中 8 位、B 低 8 位）
+float DecodeShadowDepth(vec3 c)
+{
+    vec3 b = floor(c * 255.0 + 0.5);
+    return (b.r * 65536.0 + b.g * 256.0 + b.b) / 16777215.0;
+}
+
+float SampleShadow(vec3 shadowPos)
+{
+    // SDL3 的 NDC 是 y 向上（对应纹理 v=0 在上）：v = 0.5 - y/2
+    vec2 uv = vec2(shadowPos.x * 0.5 + 0.5, 0.5 - shadowPos.y * 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)
+        return 1.0;
+    float stored = DecodeShadowDepth(texture(_shadowMap, uv).rgb);
+    return (shadowPos.z - ShadowParams.y) <= stored ? 1.0 : 0.0;
+}
 
 const float PI = 3.14159265359;
 
@@ -1311,8 +1583,16 @@ void main()
 
         vec3 spec = D * G * F / (4.0 * ndl * ndv + 1e-4);
         vec3 diff = (1.0 - F) * (1.0 - metallic) * base / PI;
+
+        float shadow = 1.0;
+        if (ShadowParams.x > 0.5 && i == int(ShadowParams.z + 0.5))
+        {
+            vec4 sp = ShadowMatrix * vec4(fsin_Pos, 1.0);
+            shadow = SampleShadow(sp.xyz);
+        }
+
         // ×PI 让「强度 1 的白色方向光」在正照时亮度 ≈ 反照率（和旧公式手感一致）
-        color += (diff + spec) * lc.rgb * att * ndl * PI;
+        color += (diff + spec) * lc.rgb * att * ndl * PI * shadow;
     }
 
     fsout_Color = vec4(clamp(color, 0.0, 1.0) * a, a);
@@ -1373,6 +1653,38 @@ void main()
     sum += texture(_texture, uv + vec2(-0.375, -0.125) * step);
     sum += texture(_texture, uv + vec2( 0.125, -0.375) * step);
     fsout_Color = Unpremultiply(sum * 0.25);
+}";
+
+    private const string ShadowVertexCode =
+        @"
+#version 450
+layout(location = 0) in vec3 Position;
+
+layout(set = 0, binding = 0, std140) uniform Frame
+{
+    mat4 ViewProj;
+};
+
+void main()
+{
+    gl_Position = ViewProj * vec4(Position, 1.0);
+}";
+
+    private const string ShadowFragmentCode =
+        @"
+#version 450
+layout(location = 0) out vec4 fsout_Color;
+
+// 深度打包进颜色（24 位）：R 高 8 位、G 中 8 位、B 低 8 位
+void main()
+{
+    float d = clamp(gl_FragCoord.z, 0.0, 1.0);
+    float v = floor(d * 16777215.0 + 0.5);
+    float r = floor(v / 65536.0);
+    v -= r * 65536.0;
+    float g = floor(v / 256.0);
+    float b = v - g * 256.0;
+    fsout_Color = vec4(r / 255.0, g / 255.0, b / 255.0, 1.0);
 }";
 
     #endregion

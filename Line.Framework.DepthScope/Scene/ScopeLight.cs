@@ -33,6 +33,8 @@ public sealed class ScopeLight : ScopeObject
     private DynamicValue<float> intensity = new(1f);
     private DynamicValue<Vector3d> direction = new(new Vector3d(0.3d, -0.7d, -0.5d));
     private DynamicValue<float> range = new(500f);
+    private DynamicValue<bool> castShadows = new(false, false);
+    private DynamicValue<float> shadowBias = new(0.003f);
 
     public ScopeLight()
     {
@@ -114,6 +116,41 @@ public sealed class ScopeLight : ScopeObject
                 range.OnChange -= HandleChanged;
             range = value ?? new(500f);
             range.OnChange += HandleChanged;
+            NotifyChanged();
+        }
+    }
+
+    /// <summary>
+    /// 是否投射阴影（默认 <c>false</c>；目前只支持方向光：每个 Scope 只有第一盏
+    /// 开了此开关的方向光参与阴影贴图，点光阴影后续再做）。
+    /// </summary>
+    public DynamicValue<bool> CastShadows
+    {
+        get => castShadows;
+        set
+        {
+            if (ReferenceEquals(castShadows, value))
+                return;
+            if (castShadows != null)
+                castShadows.OnChange -= HandleChanged;
+            castShadows = value ?? new(false, false);
+            castShadows.OnChange += HandleChanged;
+            NotifyChanged();
+        }
+    }
+
+    /// <summary>阴影深度偏移（正交深度 0..1 空间；默认 0.003，调大减轻粉刺、调小防止阴影脱离）。</summary>
+    public DynamicValue<float> ShadowBias
+    {
+        get => shadowBias;
+        set
+        {
+            if (ReferenceEquals(shadowBias, value))
+                return;
+            if (shadowBias != null)
+                shadowBias.OnChange -= HandleChanged;
+            shadowBias = value ?? new(0.003f);
+            shadowBias.OnChange += HandleChanged;
             NotifyChanged();
         }
     }

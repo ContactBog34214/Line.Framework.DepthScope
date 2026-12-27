@@ -44,6 +44,12 @@ public struct ScopeResolvedLight
 
     /// <summary>点光的照射半径。</summary>
     public float Range;
+
+    /// <summary>是否投射阴影（仅方向光有效）。</summary>
+    public bool CastShadows;
+
+    /// <summary>阴影深度偏移。</summary>
+    public float ShadowBias;
 }
 
 /// <summary>
@@ -79,6 +85,26 @@ public sealed class ScopeGeometryComposer
     /// </summary>
     public IReadOnlyList<ScopeResolvedLight> Lights => lights;
 
+    /// <summary>本帧是否启用阴影贴图（有方向光开了 CastShadows 且有几何）。</summary>
+    public bool HasShadowMap { get; private set; }
+
+    /// <summary>
+    /// 相机相对位置 → 阴影正交裁剪空间的矩阵（double 算完转 float），
+    /// 把 <c>fsin_Pos</c>（已是相机相对）直接乘它就得到阴影坐标。
+    /// </summary>
+    public Matrix4x4 ShadowMatrix { get; private set; } = Matrix4x4.Identity;
+
+    /// <summary>阴影深度偏移（来自投射阴影的那盏灯）。</summary>
+    public float ShadowBias { get; private set; }
+
+    /// <summary>投射阴影的光源在 <see cref="Lights"/> 里的下标（-1 = 没有）。</summary>
+    public int ShadowLightIndex { get; private set; } = -1;
+
+    // 本帧几何的世界包围盒（double）—— 给阴影正交矩阵拟合用
+    private Vector3d worldMin;
+    private Vector3d worldMax;
+    private bool hasWorldBounds;
+
     /// <summary>兜底材质：不透明白色。</summary>
     private static readonly ScopeMaterial FallbackMaterial = new();
 
@@ -108,6 +134,9 @@ public sealed class ScopeGeometryComposer
         transparentBatches.Clear();
         arena.Clear();
         lights.Clear();
+        hasWorldBounds = false;
+        HasShadowMap = false;
+        ShadowLightIndex = -1;
         batchOrder = 0;
 
         scope.Layout();
@@ -138,6 +167,109 @@ public sealed class ScopeGeometryComposer
         // 顶点数对齐到 3 的倍数（不足时丢弃尾部，与 UI 的约定一致）
         while (arena.Count % 3 != 0)
             arena.RemoveLast();
+
+        ResolveShadowMatrix(cameraPos);
+    }
+
+    /// <summary>
+    /// 找第一盏开了 CastShadows 的方向光，把场景世界包围盒拟合成沿光方向的正交投影，
+    /// 出「相机相对位置 → 阴影裁剪空间」的矩阵。
+    /// </summary>
+    private void ResolveShadowMatrix(Vector3d cameraPos)
+    {
+        if (!hasWorldBounds)
+            return;
+
+        for (int i = 0; i < lights.Count; i++)
+        {
+            ScopeResolvedLight light = lights[i];
+            if (light.IsPoint || !light.CastShadows)
+                continue;
+
+            Vector3d toLight = light.PositionOrDirection; // 指向光源（已归一化）
+            Vector3d viewDir = -toLight; // 光「看」的方向
+            Vector3d up =
+                Math.Abs(viewDir.Y) > 0.99d ? Vector3d.UnitZ : Vector3d.UnitY;
+            Vector3d xAxis = Vector3d.Cross(up, viewDir).Normalized();
+            Vector3d yAxis = Vector3d.Cross(viewDir, xAxis).Normalized();
+            if (xAxis.LengthSquared() < 1e-12 || yAxis.LengthSquared() < 1e-12)
+                continue;
+
+            Vector3d center = (worldMin + worldMax) * 0.5d;
+
+            // 8 个角在光空间里的范围
+            double minX = double.MaxValue,
+                maxX = double.MinValue;
+            double minY = double.MaxValue,
+                maxY = double.MinValue;
+            double minZ = double.MaxValue,
+                maxZ = double.MinValue;
+            for (int c = 0; c < 8; c++)
+            {
+                var corner = new Vector3d(
+                    (c & 1) == 0 ? worldMin.X : worldMax.X,
+                    (c & 2) == 0 ? worldMin.Y : worldMax.Y,
+                    (c & 4) == 0 ? worldMin.Z : worldMax.Z
+                );
+                Vector3d rel = corner - center;
+                double lx = Vector3d.Dot(rel, xAxis);
+                double ly = Vector3d.Dot(rel, yAxis);
+                double lz = Vector3d.Dot(rel, viewDir);
+                minX = Math.Min(minX, lx);
+                maxX = Math.Max(maxX, lx);
+                minY = Math.Min(minY, ly);
+                maxY = Math.Max(maxY, ly);
+                minZ = Math.Min(minZ, lz);
+                maxZ = Math.Max(maxZ, lz);
+            }
+
+            // 防止退化（薄片 / 单点）
+            const double MinSpan = 1e-3;
+            if (maxX - minX < MinSpan) { minX -= MinSpan; maxX += MinSpan; }
+            if (maxY - minY < MinSpan) { minY -= MinSpan; maxY += MinSpan; }
+            if (maxZ - minZ < MinSpan) { minZ -= MinSpan; maxZ += MinSpan; }
+
+            // 世界 → 光空间（平移到包围盒中心、投影到光基）
+            Matrix4x4d view = new()
+            {
+                M11 = xAxis.X,
+                M21 = xAxis.Y,
+                M31 = xAxis.Z,
+                M41 = -Vector3d.Dot(center, xAxis),
+                M12 = yAxis.X,
+                M22 = yAxis.Y,
+                M32 = yAxis.Z,
+                M42 = -Vector3d.Dot(center, yAxis),
+                M13 = viewDir.X,
+                M23 = viewDir.Y,
+                M33 = viewDir.Z,
+                M43 = -Vector3d.Dot(center, viewDir),
+                M44 = 1d,
+            };
+
+            // 正交投影：x,y → [-1,1]，z → [0,1]（深度存 0..1，近=0 远=1）
+            double sx = 2d / (maxX - minX);
+            double sy = 2d / (maxY - minY);
+            double sz = 1d / (maxZ - minZ);
+            Matrix4x4d proj = new()
+            {
+                M11 = sx,
+                M41 = -(maxX + minX) * sx * 0.5d,
+                M22 = sy,
+                M42 = -(maxY + minY) * sy * 0.5d,
+                M33 = sz,
+                M43 = -minZ * sz,
+                M44 = 1d,
+            };
+
+            // 顶点流里存的是相机相对位置：先加回相机位置再进光空间 = T(camPos) * (view * proj)
+            Matrix4x4d camRel = Matrix4x4d.CreateTranslation(cameraPos) * (view * proj);
+            ShadowMatrix = camRel.ToFloat();
+            ShadowBias = light.ShadowBias;
+            ShadowLightIndex = i;
+            HasShadowMap = true;
+            return;
+        }
     }
 
     private void Walk(
@@ -258,9 +390,12 @@ public sealed class ScopeGeometryComposer
 
             // 双精度世界变换 → 先减去相机位置（相机相对渲染）再转 float：
             // 世界坐标再大（几百万单位）顶点在 GPU 侧也保持小数值、不抖。
-            w0 = TransformVertex(v0, world, normalMatrix, cameraPos, m, opacity);
-            w1 = TransformVertex(v1, world, normalMatrix, cameraPos, m, opacity);
-            w2 = TransformVertex(v2, world, normalMatrix, cameraPos, m, opacity);
+            w0 = TransformVertex(v0, world, normalMatrix, cameraPos, m, opacity, out var wp0);
+            w1 = TransformVertex(v1, world, normalMatrix, cameraPos, m, opacity, out var wp1);
+            w2 = TransformVertex(v2, world, normalMatrix, cameraPos, m, opacity, out var wp2);
+            ExpandWorldBounds(wp0);
+            ExpandWorldBounds(wp1);
+            ExpandWorldBounds(wp2);
 
             int before = vertexList.Count;
             if (!clip.HasClip)
@@ -312,6 +447,8 @@ public sealed class ScopeGeometryComposer
                     PositionOrDirection = worldPos - cameraPos,
                     Color = color,
                     Range = MathF.Max(light.Range, 1e-3f),
+                    CastShadows = false,
+                    ShadowBias = light.ShadowBias,
                 }
             );
         }
@@ -328,6 +465,8 @@ public sealed class ScopeGeometryComposer
                     PositionOrDirection = dir,
                     Color = color,
                     Range = 0f,
+                    CastShadows = light.CastShadows.Value,
+                    ShadowBias = light.ShadowBias,
                 }
             );
         }
@@ -338,16 +477,38 @@ public sealed class ScopeGeometryComposer
         new(v.Position, -v.Normal, v.Color, v.UV);
 
     /// <summary>本地顶点 → 相机相对空间顶点（位置 / 法线 / 顶点色 × 材质色 × 不透明度）。</summary>
+    private void ExpandWorldBounds(in Vector3d p)
+    {
+        if (!hasWorldBounds)
+        {
+            worldMin = p;
+            worldMax = p;
+            hasWorldBounds = true;
+            return;
+        }
+        worldMin = new Vector3d(
+            Math.Min(worldMin.X, p.X),
+            Math.Min(worldMin.Y, p.Y),
+            Math.Min(worldMin.Z, p.Z)
+        );
+        worldMax = new Vector3d(
+            Math.Max(worldMax.X, p.X),
+            Math.Max(worldMax.Y, p.Y),
+            Math.Max(worldMax.Z, p.Z)
+        );
+    }
+
     private static ScopeVertex TransformVertex(
         in ScopeVertex v,
         in Matrix4x4d world,
         in Matrix4x4d normalMatrix,
         Vector3d cameraPos,
         ScopeMaterial m,
-        float opacity
+        float opacity,
+        out Vector3d worldPos
     )
     {
-        Vector3d worldPos = Vector3d.Transform(v.Position, world);
+        worldPos = Vector3d.Transform(v.Position, world);
         Vector3 p = (Vector3)(worldPos - cameraPos);
         Vector3d nd = Vector3d.TransformNormal(v.Normal, normalMatrix);
         double nl = nd.Length();

@@ -171,6 +171,8 @@ public static class Program
             Direction = new Vector3d(0.3d, -0.7d, -0.5d),
             Color = new RgbaFloat(1f, 0.96f, 0.9f, 1f),
             Intensity = 0.7f,
+            CastShadows = new(true, false),
+            ShadowBias = new(0.002f),
         };
         var lampLight = new ScopeLight
         {
@@ -326,6 +328,20 @@ public static class Program
             ],
         };
         scope.AddChild(cluster);
+
+        // 地面（实心薄板）：让阴影贴图有个能看出投影的平面（细网格线上看不出来）
+        var floor = new ScopeBox
+        {
+            Name = "Floor",
+            Size = new Vector3(1400f, 8f, 1400f),
+            Position = new Vector3d(0f, 236f, 200f),
+            Material = new ScopeMaterial
+            {
+                Color = new RgbaFloat(0.26f, 0.28f, 0.34f, 1f),
+                Roughness = 0.9f,
+            },
+        };
+        scope.AddChild(floor);
 
         // 地面网格：XZ 平面上的等距线，放到物体下方（世界 +Y 向下）
         var grid = new ScopeGrid
