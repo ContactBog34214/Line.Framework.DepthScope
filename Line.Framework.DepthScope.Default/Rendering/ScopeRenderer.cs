@@ -117,6 +117,30 @@ public sealed class ScopeRenderer : IDisposable
     /// <summary>SSAO 对比度（pow 指数，默认 1.5）。</summary>
     public float SsaoPower { get; set; } = 1.5f;
 
+    private readonly IResourceLayout ssrSampleLayout;
+
+    /// <summary>是否开启 SSR（屏幕空间反射，默认开启）。</summary>
+    public bool SsrEnabled { get; set; } = true;
+
+    /// <summary>SSR 最大追踪距离（世界单位，默认 600）。</summary>
+    public float SsrMaxDistance { get; set; } = 600f;
+
+    /// <summary>SSR 深度厚度阈值（世界单位，默认 25：射线穿透深度在这个范围内算命中）。</summary>
+    public float SsrThickness { get; set; } = 25f;
+
+    /// <summary>SSR 强度（默认 0.8）。</summary>
+    public float SsrIntensity { get; set; } = 0.8f;
+
+    private IShader ssrFragmentShader;
+    private IPipeline ssrPipeline;
+    private IRenderTarget ssrTarget;
+    private IResourceSet ssrSampleSet;
+    private ITexture ssrSampleDepthTex;
+    private IDeviceBuffer ssrParamBuffer;
+    private IResourceSet ssrParamSet;
+    private uint ssrW;
+    private uint ssrH;
+
     private IShader ssaoFragmentShader;
     private IPipeline ssaoPipeline;
     private IDeviceBuffer ssaoParamBuffer;
@@ -201,6 +225,7 @@ public sealed class ScopeRenderer : IDisposable
     private IResourceSet resolveSceneSet; // (场景, Bloom, SSAO) 三采样器，还原 pass 用
     private ITexture resolveSceneBloomTex;
     private ITexture resolveSceneAoTex;
+    private ITexture resolveSceneSsrTex;
     private uint sceneWidth;
     private uint sceneHeight;
     private IGraphicsFence sceneFence; // 上一次提交的 fence：它跑完（还原 pass 读完场景目标）前不能复用场景目标
@@ -308,6 +333,12 @@ public sealed class ScopeRenderer : IDisposable
                         Kind = ResourceKind.TextureSampler,
                         Stages = ShaderStage.Fragment,
                     },
+                    new()
+                    {
+                        Name = "Ssr",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
                 ],
             }
         );
@@ -350,6 +381,27 @@ public sealed class ScopeRenderer : IDisposable
                     new()
                     {
                         Name = "Bloom",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                ],
+            }
+        );
+
+        ssrSampleLayout = factory.CreateResourceLayout(
+            new ResourceLayoutCreateInfo
+            {
+                Elements =
+                [
+                    new()
+                    {
+                        Name = "Depth",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "Color",
                         Kind = ResourceKind.TextureSampler,
                         Stages = ShaderStage.Fragment,
                     },
@@ -516,7 +568,14 @@ public sealed class ScopeRenderer : IDisposable
         // ---- 更新 UBO ----
         UpdateFrameUniform(slot, scope, camera, renderSize.X, renderSize.Y);
         bool bloomOn = BloomEnabled;
-        UpdateResolveUniform(slot, renderSize, new Vector2(outW, outH), rgssMode, bloomOn);
+        UpdateResolveUniform(
+            slot,
+            renderSize,
+            new Vector2(outW, outH),
+            rgssMode,
+            bloomOn,
+            SsrEnabled
+        );
 
         // ---- 录制 ----
         commandList ??= device.ResourceFactory.CreateCommandList("ScopeRenderer");
@@ -546,13 +605,18 @@ public sealed class ScopeRenderer : IDisposable
             if (ssaoOn)
                 RecordSsaoPasses(camera, renderSize, sceneW, sceneH);
 
+            // 1.7) SSR：半分辨率屏幕空间反射（结果在 ssrTarget）
+            bool ssrOn = SsrEnabled;
+            if (ssrOn)
+                RecordSsrPasses(camera, renderSize, sceneW, sceneH);
+
             // 2) 还原 / 降采样 pass → 1× 的直通 alpha 目标
             //    （RGSS 时同一遍里做旋转网格 4 点降采样；Bloom 在这一遍里加回去）
             commandList.SetRenderTarget(slot.StraightTarget);
             commandList.ClearColorTarget(0, new RgbaFloat(0f, 0f, 0f, 0f));
             commandList.SetPipeline(unpremultiplyPipeline);
             commandList.SetViewport(0f, 0f, outW, outH);
-            commandList.SetGraphicsResourceSet(0, GetResolveSceneSet(bloomOn, ssaoOn));
+            commandList.SetGraphicsResourceSet(0, GetResolveSceneSet(bloomOn, ssaoOn, ssrOn));
             commandList.SetGraphicsResourceSet(1, slot.ResolveSet);
             commandList.SetVertexBuffer(0, fullscreenQuadBuffer);
             commandList.Draw(6, 1, 0, 0);
@@ -614,7 +678,8 @@ public sealed class ScopeRenderer : IDisposable
         Vector2 renderSize,
         Vector2 outSize,
         bool rgss,
-        bool bloomOn
+        bool bloomOn,
+        bool ssrOn
     )
     {
         float uvScaleX = renderSize.X / sceneWidth;
@@ -633,9 +698,10 @@ public sealed class ScopeRenderer : IDisposable
         data[6] = 0f;
         data[7] = 0f;
         // vec4 Bloom：x = 强度，y = 是否启用
+        // vec4 Bloom：x = 强度，y = 是否启用 Bloom，z = 是否启用 SSR
         data[8] = BloomIntensity;
         data[9] = bloomOn ? 1f : 0f;
-        data[10] = 0f;
+        data[10] = ssrOn ? 1f : 0f;
         data[11] = 0f;
 
         slot.ResolveBuffer.Update(0, MemoryMarshal.AsBytes(data));
@@ -962,6 +1028,12 @@ public sealed class ScopeRenderer : IDisposable
                     new()
                     {
                         Name = "Ssao",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "Ssr",
                         Kind = ResourceKind.TextureSampler,
                         Stages = ShaderStage.Fragment,
                     },
@@ -1299,6 +1371,77 @@ public sealed class ScopeRenderer : IDisposable
             }
         );
 
+        // ---- SSR 管线与参数 ----
+        var ssrHintLayout = factory.CreateResourceLayout(
+            new ResourceLayoutCreateInfo
+            {
+                Elements =
+                [
+                    new()
+                    {
+                        Name = "Depth",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "Color",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "SsaoParams",
+                        Kind = ResourceKind.UniformBuffer,
+                        Stages = ShaderStage.Fragment,
+                        SizeInBytes = SsaoUniformBytes,
+                    },
+                ],
+            }
+        );
+        ssrFragmentShader = factory.CreateShader(
+            new ShaderCreateInfo
+            {
+                Stage = ShaderStage.Fragment,
+                Bytes = Encoding.UTF8.GetBytes(SsrFragmentCode),
+                EntryPoint = "main",
+                ResourceLayout = ssrHintLayout,
+            }
+        );
+        ssrPipeline = factory.CreatePipeline(
+            new PipelineCreateInfo
+            {
+                Mode = new GraphicsDescription
+                {
+                    RasterizerState = unpremultiplyRasterizer,
+                    PrimitiveTopology = PrimitiveTopology.TriangleList,
+                    ShaderSet = new()
+                    {
+                        VertexLayouts = [fullscreenLayout],
+                        Shaders = [fullscreenVertexShader, ssrFragmentShader],
+                    },
+                    Outputs = SingleColorOutput,
+                    BlendState = BlendStateDescription.SingleDisabled,
+                    DepthStencilState = DepthStencilStateDescription.Disabled,
+                },
+                ResourceLayouts = [ssrSampleLayout, ssaoParamsLayout],
+            }
+        );
+        ssrParamBuffer = factory.CreateBuffer(
+            new BufferCreateInfo
+            {
+                SizeInBytes = SsaoUniformBytes,
+                Usage = BufferUsage.Uniform | BufferUsage.Dynamic,
+            }
+        );
+        ssrParamSet = factory.CreateResourceSet(
+            new ResourceSetCreateInfo
+            {
+                Layout = ssaoParamsLayout,
+                Bindings = [ResourceBinding.FromBuffer(ssrParamBuffer)],
+            }
+        );
+
         // 全屏四边形：顶点固定，只上传一次
         fullscreenQuadBuffer = factory.CreateBuffer(
             new BufferCreateInfo
@@ -1488,14 +1631,16 @@ public sealed class ScopeRenderer : IDisposable
     }
 
     /// <summary>还原 pass 的 (场景, Bloom) 采样集（Bloom 关闭/目标重建时跟着换）。</summary>
-    private IResourceSet GetResolveSceneSet(bool bloomOn, bool ssaoOn)
+    private IResourceSet GetResolveSceneSet(bool bloomOn, bool ssaoOn, bool ssrOn)
     {
         ITexture bloomTex = bloomOn ? bloomTargetA.ColorTextures[0] : whiteTexture;
         ITexture aoTex = ssaoOn ? aoTargetA.ColorTextures[0] : whiteTexture;
+        ITexture ssrTex = ssrOn ? ssrTarget.ColorTextures[0] : whiteTexture;
         if (
             resolveSceneSet != null
             && ReferenceEquals(resolveSceneBloomTex, bloomTex)
             && ReferenceEquals(resolveSceneAoTex, aoTex)
+            && ReferenceEquals(resolveSceneSsrTex, ssrTex)
         )
             return resolveSceneSet;
 
@@ -1509,11 +1654,13 @@ public sealed class ScopeRenderer : IDisposable
                     ResourceBinding.FromTextureSampler(sceneTarget.ColorTextures[0]),
                     ResourceBinding.FromTextureSampler(bloomTex),
                     ResourceBinding.FromTextureSampler(aoTex),
+                    ResourceBinding.FromTextureSampler(ssrTex),
                 ],
             }
         );
         resolveSceneBloomTex = bloomTex;
         resolveSceneAoTex = aoTex;
+        resolveSceneSsrTex = ssrTex;
         return resolveSceneSet;
     }
 
@@ -1564,6 +1711,95 @@ public sealed class ScopeRenderer : IDisposable
 
         UpdateBloomUniform(bloomBlurVBuffer, 2f, 0f, 0f, 1f / bloomH);
         DrawFullscreenBlit(bloomTargetA, bloomW, bloomH, bloomSampleB, bloomBlurVSet);
+    }
+
+    #endregion
+
+    #region SSR
+
+    /// <summary>确保 SSR 的半分辨率反射目标就绪。</summary>
+    private void EnsureSsrTarget(uint srcW, uint srcH)
+    {
+        uint w = Math.Max(1u, srcW / 2u);
+        uint h = Math.Max(1u, srcH / 2u);
+        if (ssrTarget != null && ssrW == w && ssrH == h)
+            return;
+
+        Release(ssrTarget);
+        ssrTarget = null;
+        ssrW = w;
+        ssrH = h;
+        ssrTarget = device.ResourceFactory.CreateRenderTarget(
+            new RenderTargetCreateInfo
+            {
+                Width = w,
+                Height = h,
+                ColorFormats = [PixelFormat.R8G8B8A8UNorm],
+            }
+        );
+    }
+
+    /// <summary>SSR 采样集：场景线性深度附件（最近邻）+ 场景颜色（线性采样）。</summary>
+    private IResourceSet GetSsrSampleSet()
+    {
+        ITexture depthTex = sceneTarget.ColorTextures[1];
+        if (ssrSampleSet != null && ReferenceEquals(ssrSampleDepthTex, depthTex))
+            return ssrSampleSet;
+
+        Release(ssrSampleSet);
+        ssrSampleSet = device.ResourceFactory.CreateResourceSet(
+            new ResourceSetCreateInfo
+            {
+                Layout = ssrSampleLayout,
+                Bindings =
+                [
+                    ResourceBinding.FromTextureSampler(depthTex, shadowSampler),
+                    ResourceBinding.FromTextureSampler(sceneTarget.ColorTextures[0]),
+                ],
+            }
+        );
+        ssrSampleDepthTex = depthTex;
+        return ssrSampleSet;
+    }
+
+    /// <summary>录制 SSR：半分辨率屏幕空间反射（复用 SSAO 的参数布局）。</summary>
+    private void RecordSsrPasses(ScopeCamera camera, Vector2 renderSize, uint sceneW, uint sceneH)
+    {
+        EnsureSsrTarget(sceneW, sceneH);
+
+        Matrix4x4 vp = camera.GetCameraRelativeViewProjection(renderSize);
+        Matrix4x4.Invert(vp, out Matrix4x4 invVp);
+
+        Span<float> data = stackalloc float[SsaoUniformBytes / 4];
+        data.Clear();
+        var vpFloats = MemoryMarshal.Cast<Matrix4x4, float>(MemoryMarshal.CreateSpan(ref vp, 1));
+        vpFloats.CopyTo(data[..16]);
+        var invFloats = MemoryMarshal.Cast<Matrix4x4, float>(
+            MemoryMarshal.CreateSpan(ref invVp, 1)
+        );
+        invFloats.CopyTo(data[16..32]);
+        // x = 最大追踪距离，y = 厚度阈值，z = 强度
+        data[32] = SsrMaxDistance;
+        data[33] = SsrThickness;
+        data[34] = SsrIntensity;
+        data[35] = 0f;
+        data[36] = sceneW;
+        data[37] = sceneH;
+        data[38] = 1f / sceneW;
+        data[39] = 1f / sceneH;
+        data[40] = vp.M33;
+        data[41] = vp.M43;
+        data[42] = MathF.Max(camera.Far.Value, 1e-3f);
+        data[43] = 0f;
+        ssrParamBuffer.Update(0, MemoryMarshal.AsBytes(data));
+
+        commandList.SetRenderTarget(ssrTarget);
+        commandList.SetPipeline(ssrPipeline);
+        commandList.SetViewport(0f, 0f, ssrW, ssrH);
+        commandList.SetGraphicsResourceSet(0, GetSsrSampleSet());
+        commandList.SetGraphicsResourceSet(1, ssrParamSet);
+        commandList.SetVertexBuffer(0, fullscreenQuadBuffer);
+        commandList.Draw(6, 1, 0, 0);
     }
 
     #endregion
@@ -1926,6 +2162,22 @@ public sealed class ScopeRenderer : IDisposable
         foreach (var set in textureSets.Values)
             Release(set);
         textureSets.Clear();
+        Release(ssrTarget);
+        Release(ssrSampleSet);
+        Release(ssrParamSet);
+        Release(ssrParamBuffer);
+        Release(ssrPipeline);
+        Release(ssrFragmentShader);
+        ssrTarget = null;
+        ssrSampleSet = null;
+        ssrSampleDepthTex = null;
+        ssrParamSet = null;
+        ssrParamBuffer = null;
+        ssrPipeline = null;
+        ssrFragmentShader = null;
+        ssrW = 0;
+        ssrH = 0;
+
         Release(aoSampleA);
         Release(aoSampleB);
         Release(aoTargetA);
@@ -2013,6 +2265,7 @@ public sealed class ScopeRenderer : IDisposable
         Release(bloomParamsLayout);
         Release(bloomSampleLayout);
         Release(ssaoParamsLayout);
+        Release(ssrSampleLayout);
         Release(resolveLayout);
         Release(resolveShaderHintLayout);
         Release(frameLayout);
@@ -2130,14 +2383,22 @@ vec3 PackDepth01(float d)
 
 void main()
 {
-    // 线性视图深度（相机相对 z / 远平面）→ 附件 1（SSAO 用来重建位置）
-    fsout_DepthLinear = vec4(PackDepth01(fsin_Pos.z / max(DepthInfo.x, 1e-3)), 1.0);
+    float nLen = length(fsin_Normal);
+    // 反射率（供 SSR）：光滑度（1-粗糙度）× 金属权重；Unlit（无法线）为 0
+    float reflectivity = 0.0;
+    if (nLen > 1e-4)
+    {
+        float m0 = clamp(fsin_Material.x, 0.0, 1.0);
+        float r0 = clamp(fsin_Material.y, 0.04, 1.0);
+        reflectivity = clamp((1.0 - r0) * mix(0.25, 1.0, m0), 0.0, 1.0);
+    }
+
+    // 线性视图深度（相机相对 z / 远平面）→ 附件 1（SSAO/SSR 用来重建位置）；alpha = 反射率
+    fsout_DepthLinear = vec4(PackDepth01(fsin_Pos.z / max(DepthInfo.x, 1e-3)), reflectivity);
 
     vec4 tex = texture(_texture, fsin_UV);
     vec3 base = fsin_Color.rgb * tex.rgb;
     float a = clamp(fsin_Color.a * tex.a, 0.0, 1.0);
-
-    float nLen = length(fsin_Normal);
     // 法线长度为 0（CPU 端按材质 Unlit 清零）= 不受光照，原色输出
     if (nLen <= 1e-4)
     {
@@ -2261,12 +2522,13 @@ layout(location = 0) out vec4 fsout_Color;
 layout(set = 0, binding = 0) uniform sampler2D _texture;
 layout(set = 0, binding = 1) uniform sampler2D _bloom;
 layout(set = 0, binding = 2) uniform sampler2D _ssao;
+layout(set = 0, binding = 3) uniform sampler2D _ssr;
 
 layout(set = 1, binding = 0, std140) uniform Resolve
 {
     vec4 UvScaleAndStep; // xy = 输出 uv → 场景纹理 uv 的缩放，zw = 一个输出像素在场景纹理 uv 里的步长
     vec4 Params;         // x = 模式（0 = 单点，1 = RGSS 4 点）
-    vec4 Bloom;          // x = 强度，y = 是否启用
+    vec4 Bloom;          // x = 强度，y = 是否启用 Bloom，z = 是否启用 SSR
 };
 
 // 预乘 → 直通：UI 主 pass 是 SrcAlpha 直通混合，拿到预乘纹理会被乘两次而发暗。
@@ -2300,6 +2562,10 @@ void main()
 
     // SSAO：环境光遮蔽乘到颜色上（关闭时绑白纹理，乘 1 无影响）
     c.rgb *= texture(_ssao, fsin_UV).r;
+
+    // SSR：叠加上屏幕空间反射颜色（SSR 着色器里已乘过权重/衰减）
+    if (Bloom.z > 0.5)
+        c.rgb += texture(_ssr, fsin_UV).rgb;
 
     // Bloom：直通颜色空间里加回溢光（超出 1 的截到 1，保持 LDR 直通输出）
     if (Bloom.y > 0.5)
@@ -2340,6 +2606,109 @@ void main()
     sum += (texture(_texture, uv + dir * 1.3846).rgb + texture(_texture, uv - dir * 1.3846).rgb) * 0.316216;
     sum += (texture(_texture, uv + dir * 3.2308).rgb + texture(_texture, uv - dir * 3.2308).rgb) * 0.070270;
     fsout_Color = vec4(sum, 1.0);
+}";
+
+    private const string SsrFragmentCode =
+        @"
+#version 450
+layout(location = 0) in vec2 fsin_UV;
+layout(location = 0) out vec4 fsout_Color;
+
+layout(set = 0, binding = 0) uniform sampler2D _depth;
+layout(set = 0, binding = 1) uniform sampler2D _color;
+
+layout(set = 1, binding = 0, std140) uniform SsaoParams
+{
+    mat4 VP;
+    mat4 InvVP;
+    vec4 Params;   // x = 最大距离, y = 厚度阈值, z = 强度
+    vec4 Screen;   // x = 场景宽, y = 场景高, z = 1/宽, w = 1/高
+    vec4 Proj;     // x = M33, y = M43, z = 远平面
+};
+
+float DecodeDepth(vec3 c)
+{
+    vec3 b = floor(c * 255.0 + 0.5);
+    return (b.r * 65536.0 + b.g * 256.0 + b.b) / 16777215.0;
+}
+
+float SampleLinearZ(vec2 uv)
+{
+    return DecodeDepth(texture(_depth, uv).rgb) * Proj.z;
+}
+
+vec3 ReconstructPos(vec2 uv, float z)
+{
+    float ndcZ = Proj.x + Proj.y / max(z, 1e-4);
+    vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, ndcZ, 1.0);
+    vec4 p = InvVP * clip;
+    return p.xyz / max(p.w, 1e-6);
+}
+
+void main()
+{
+    vec2 uv = fsin_UV;
+    vec4 dcol = texture(_depth, uv);
+    float d = DecodeDepth(dcol.rgb);
+    float reflectivity = dcol.a;
+    if (d >= 0.9995 || reflectivity <= 0.03)
+    {
+        fsout_Color = vec4(0.0);
+        return;
+    }
+
+    float z = d * Proj.z;
+    vec3 p = ReconstructPos(uv, z);
+
+    // 法线（与 SSAO 同法：相邻像素重建位置叉积）
+    vec3 pR = ReconstructPos(uv + vec2(Screen.z, 0.0), SampleLinearZ(uv + vec2(Screen.z, 0.0)));
+    vec3 pD = ReconstructPos(uv + vec2(0.0, Screen.w), SampleLinearZ(uv + vec2(0.0, Screen.w)));
+    vec3 N = normalize(cross(pR - p, pD - p));
+    if (dot(N, -normalize(p)) < 0.0)
+        N = -N;
+
+    vec3 V = normalize(p);     // 相机 → 表面
+    vec3 R = reflect(V, N);    // 反射方向（离开表面）
+    vec3 start = p + N * (Params.y * 0.5);
+
+    const int STEPS = 28;
+    float stepScale = Params.x / float(STEPS) * 0.5;
+    float t = 0.0;
+    float hit = 0.0;
+    float hitFade = 0.0;
+    vec3 hitColor = vec3(0.0);
+
+    for (int i = 0; i < STEPS; i++)
+    {
+        // 递增步长：近处细、远处粗
+        t += stepScale * (1.0 + float(i) * 0.4);
+        vec3 ray = start + R * t;
+        if (ray.z >= Proj.z)
+            break;
+
+        vec4 clip = VP * vec4(ray, 1.0);
+        if (clip.w <= 0.0)
+            break;
+        vec2 suv = vec2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+        if (suv.x <= 0.0 || suv.x >= 1.0 || suv.y <= 0.0 || suv.y >= 1.0)
+            break;
+
+        float sz = SampleLinearZ(suv);
+        float diff = ray.z - sz;
+        if (diff > 0.0 && diff < Params.y)
+        {
+            hit = 1.0;
+            hitFade = 1.0 - (float(i) + 1.0) / float(STEPS);
+            hitColor = texture(_color, suv).rgb;
+            break;
+        }
+    }
+
+    // 菲涅尔（Schlick）：视角越斜反射越强
+    float ndv = max(dot(-V, N), 0.0);
+    float fres = pow(1.0 - ndv, 3.0);
+    float weight = reflectivity * mix(0.35, 1.0, fres) * hit * Params.z * (0.35 + 0.65 * hitFade);
+    fsout_Color = vec4(hitColor * weight, 1.0);
 }";
 
     private const string SsaoFragmentCode =
