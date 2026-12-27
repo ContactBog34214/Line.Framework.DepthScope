@@ -105,6 +105,9 @@ public sealed class ScopeGeometryComposer
     private Vector3d worldMax;
     private bool hasWorldBounds;
     private double renderDistance;
+    private double renderDistanceFade;
+    private Vector3d viewForward;
+    private ScopeClipVolume distanceClipVolume;
 
     /// <summary>本帧是否有几何包围盒（<see cref="WorldMin"/> / <see cref="WorldMax"/> 有效）。</summary>
     public bool HasWorldBounds => hasWorldBounds;
@@ -134,17 +137,34 @@ public sealed class ScopeGeometryComposer
     /// <param name="camera">相机（决定相机相对原点与透明批次排序）</param>
     /// <param name="context">对象的呈现上下文（View 缩放 / 渲染像素尺寸）</param>
     /// <param name="renderDistance">
-    /// 渲染视距（世界单位；&lt;= 0 表示不限制）：中心点超出这个距离的几何块直接不产出顶点
-    /// （GPU 侧的远裁剪面也同步限制到该距离，边缘的三角形会被裁断）。
+    /// 渲染视距（世界单位；&lt;= 0 表示不限制）：按三角面裁剪到相机为中心的球内
+    /// （超出视距的部分被裁掉，边缘的三角形被截断）。
+    /// </param>
+    /// <param name="renderDistanceFade">
+    /// 视距淡出距离（世界单位；默认 0 = 硬裁）：大于 0 时，视距之外再多允许渲染这么远，
+    /// 透明度从视距处的 1 线性淡出到边界处的 0（这部分走透明混合）。
     /// </param>
     public void Compose(
         Scope scope,
         ScopeCamera camera,
         ScopeBuildContext context,
-        double renderDistance = 0d
+        double renderDistance = 0d,
+        double renderDistanceFade = 0d
     )
     {
         this.renderDistance = renderDistance;
+        this.renderDistanceFade = Math.Max(renderDistanceFade, 0d);
+        // 渲染视距按「沿相机视线方向的深度」裁（与远裁剪面同一度量）：
+        // 相机相对顶点位置在世界轴向里，所以裁剪平面法线 = 相机朝向
+        viewForward = camera.Forward;
+        if (viewForward.LengthSquared() < 1e-12)
+            viewForward = Vector3d.UnitZ;
+        distanceClipVolume =
+            renderDistance > 0d
+                ? ScopeClipVolume.FromPlane(
+                    new ScopeClipPlane(viewForward, renderDistance + this.renderDistanceFade)
+                )
+                : default;
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentNullException.ThrowIfNull(camera);
 
@@ -362,18 +382,10 @@ public sealed class ScopeGeometryComposer
 
         Vector3d worldCenter = Vector3d.Transform(localCenter, world);
         double depthSquared = (worldCenter - cameraPos).LengthSquared();
-        // 渲染视距：整块的包围球都在视距外才剔除（大物体只有远处部分被 GPU 远平面裁断）
-        if (renderDistance > 0d)
-        {
-            double dist = Math.Sqrt(depthSquared);
-            Vector3d half = (owner.LocalBoundsMax - owner.LocalBoundsMin) * 0.5d;
-            double sx = Math.Sqrt(world.M11 * world.M11 + world.M21 * world.M21 + world.M31 * world.M31);
-            double sy = Math.Sqrt(world.M12 * world.M12 + world.M22 * world.M22 + world.M32 * world.M32);
-            double sz = Math.Sqrt(world.M13 * world.M13 + world.M23 * world.M23 + world.M33 * world.M33);
-            double radius = half.Length() * Math.Max(sx, Math.Max(sy, sz));
-            if (dist - radius > renderDistance)
-                return;
-        }
+        // 渲染视距按三角面裁剪（下面逐面处理），这里不再做整块剔除
+        double distLimit = renderDistance;
+        double distFade = renderDistanceFade;
+        Vector3d fwd = viewForward;
 
         ScopeMaterial current = null;
         ScopeBatch batch = default;
@@ -388,71 +400,111 @@ public sealed class ScopeGeometryComposer
             hasBatch = false;
         }
 
+        void EnsureBatch(ScopeMaterial m, bool forceTransparent)
+        {
+            bool trans = m.Transparent || forceTransparent;
+            var list = trans ? transparentBatches : opaqueBatches;
+            var vertexSink = trans ? transparentVertices : opaqueVertices;
+            if (
+                hasBatch
+                && ReferenceEquals(m, current)
+                && ReferenceEquals(list, batchList)
+            )
+                return;
+            Flush();
+            current = m;
+            batchList = list;
+            vertexList = vertexSink;
+            batch = new ScopeBatch
+            {
+                Start = vertexList.Count,
+                Count = 0,
+                Texture = m.Texture,
+                NormalTexture = m.NormalTexture,
+                DepthSquared = depthSquared,
+                Order = batchOrder++,
+            };
+            hasBatch = true;
+        }
+
         for (int i = 0; i + 2 < verts.Length; i += 3)
         {
-            // 每个三角形可以用自己的材质（例如 ScopeBox 的六个面）；null 回退到对象材质
-            ScopeMaterial m = owner.GetVertexMaterial(i) ?? material;
-            if (!hasBatch || !ReferenceEquals(m, current))
-            {
-                Flush();
-                current = m;
-                batchList = m.Transparent ? transparentBatches : opaqueBatches;
-                vertexList = m.Transparent ? transparentVertices : opaqueVertices;
-                batch = new ScopeBatch
-                {
-                    Start = vertexList.Count,
-                    Count = 0,
-                    Texture = m.Texture,
-                    NormalTexture = m.NormalTexture,
-                    DepthSquared = depthSquared,
-                    Order = batchOrder++,
-                };
-                hasBatch = true;
-            }
-
             if (clip.IsEmpty)
                 continue; // 裁剪区为空：整块剔除
 
-            ScopeVertex w0;
-            ScopeVertex w1;
-            ScopeVertex w2;
+            // 每个三角形可以用自己的材质（例如 ScopeBox 的六个面）；null 回退到对象材质
+            ScopeMaterial m = owner.GetVertexMaterial(i) ?? material;
+
             ref readonly var v0 = ref verts[i];
             ref readonly var v1 = ref verts[i + 1];
             ref readonly var v2 = ref verts[i + 2];
 
             // 双精度世界变换 → 先减去相机位置（相机相对渲染）再转 float：
             // 世界坐标再大（几百万单位）顶点在 GPU 侧也保持小数值、不抖。
-            w0 = TransformVertex(v0, world, normalMatrix, cameraPos, m, opacity, out var wp0);
-            w1 = TransformVertex(v1, world, normalMatrix, cameraPos, m, opacity, out var wp1);
-            w2 = TransformVertex(v2, world, normalMatrix, cameraPos, m, opacity, out var wp2);
+            ScopeVertex w0 = TransformVertex(v0, world, normalMatrix, cameraPos, m, opacity, out var wp0);
+            ScopeVertex w1 = TransformVertex(v1, world, normalMatrix, cameraPos, m, opacity, out var wp1);
+            ScopeVertex w2 = TransformVertex(v2, world, normalMatrix, cameraPos, m, opacity, out var wp2);
             ExpandWorldBounds(wp0);
             ExpandWorldBounds(wp1);
             ExpandWorldBounds(wp2);
 
-            int before = vertexList.Count;
-            if (!clip.HasClip)
+            // 渲染视距：三个顶点沿视线深度都在视距内 → 走原路径（不裁剪、不淡出）
+            bool inRange = true;
+            if (distLimit > 0d)
             {
-                vertexList.Add(w0);
-                vertexList.Add(w1);
-                vertexList.Add(w2);
+                inRange =
+                    Vector3d.Dot(wp0 - cameraPos, fwd) <= distLimit
+                    && Vector3d.Dot(wp1 - cameraPos, fwd) <= distLimit
+                    && Vector3d.Dot(wp2 - cameraPos, fwd) <= distLimit;
             }
-            else
-            {
-                // 3D Clip：完全在外 → 剔除，被平面穿过 → 截断（交点插值）
-                ScopeVertexClipper.ClipTriangle(w0, w1, w2, clip, vertexList);
 
-                // 裁剪后把原本被挡住的面也画出来：同一三角形反向绕序 + 反向法线再写一份
-                // （内壁）。仍被挡住的由深度测试自然隐藏，不做特殊处理。
-                if (backFaces)
+            if (inRange)
+            {
+                EnsureBatch(m, false);
+                int before = vertexList.Count;
+                EmitContainerClipped(w0, w1, w2, clip, backFaces, vertexList);
+                batch.Count += vertexList.Count - before;
+                continue;
+            }
+
+            // 有顶点超出视距：先过容器裁剪，再按「视距 + 淡出距离」的深度平面截断三角面
+            distanceClippedTris.Clear();
+            EmitContainerClipped(w0, w1, w2, clip, backFaces, distanceClippedTris);
+            var clippedSpan = distanceClippedTris.Span;
+            for (int t = 0; t + 2 < clippedSpan.Length; t += 3)
+            {
+                distanceClippedTris2.Clear();
+                ScopeVertexClipper.ClipTriangle(
+                    clippedSpan[t],
+                    clippedSpan[t + 1],
+                    clippedSpan[t + 2],
+                    distanceClipVolume,
+                    distanceClippedTris2
+                );
+                var cutSpan = distanceClippedTris2.Span;
+                for (int k = 0; k + 2 < cutSpan.Length; k += 3)
                 {
-                    ScopeVertex r0 = Flip(w0);
-                    ScopeVertex r1 = Flip(w1);
-                    ScopeVertex r2 = Flip(w2);
-                    // 交换绕序（保持正面朝里）
-                    ScopeVertexClipper.ClipTriangle(r0, r2, r1, clip, vertexList);
+                    ScopeVertex p0 = cutSpan[k];
+                    ScopeVertex p1 = cutSpan[k + 1];
+                    ScopeVertex p2 = cutSpan[k + 2];
+
+                    // 淡出：沿视线深度超过视距的顶点按淡出距离线性降 alpha
+                    bool anyFade = false;
+                    if (distFade > 0d)
+                    {
+                        FadeVertex(ref p0, fwd, distLimit, distFade, ref anyFade);
+                        FadeVertex(ref p1, fwd, distLimit, distFade, ref anyFade);
+                        FadeVertex(ref p2, fwd, distLimit, distFade, ref anyFade);
+                    }
+
+                    EnsureBatch(m, anyFade);
+                    int before = vertexList.Count;
+                    vertexList.Add(p0);
+                    vertexList.Add(p1);
+                    vertexList.Add(p2);
+                    batch.Count += vertexList.Count - before;
                 }
             }
-            batch.Count += vertexList.Count - before;
         }
 
         Flush();
@@ -505,6 +557,60 @@ public sealed class ScopeGeometryComposer
     }
 
     /// <summary>翻转一条边的朝向：法线取反（位置 / 颜色 / UV 不动）。</summary>
+    private readonly ScopeVertexSink distanceClippedTris = new();
+    private readonly ScopeVertexSink distanceClippedTris2 = new();
+
+    /// <summary>按沿视线深度做视距淡出：超过视距的顶点 alpha 乘 (边界-深度)/淡出距离。</summary>
+    private static void FadeVertex(
+        ref ScopeVertex v,
+        Vector3d forward,
+        double distLimit,
+        double distFade,
+        ref bool anyFade
+    )
+    {
+        double depth =
+            v.Position.X * forward.X + v.Position.Y * forward.Y + v.Position.Z * forward.Z;
+        if (depth <= distLimit)
+            return;
+        float f = (float)Math.Clamp((distLimit + distFade - depth) / distFade, 0d, 1d);
+        if (f < 0.999f)
+            anyFade = true;
+        v.Color.A *= f;
+    }
+
+    /// <summary>先过容器 3D Clip（可选背面副本），结果写进 sink。</summary>
+    private static void EmitContainerClipped(
+        in ScopeVertex w0,
+        in ScopeVertex w1,
+        in ScopeVertex w2,
+        in ScopeClipVolume clip,
+        bool backFaces,
+        ScopeVertexSink sink
+    )
+    {
+        if (!clip.HasClip)
+        {
+            sink.Add(w0);
+            sink.Add(w1);
+            sink.Add(w2);
+        }
+        else
+        {
+            // 3D Clip：完全在外 → 剔除，被平面穿过 → 截断（交点插值）
+            ScopeVertexClipper.ClipTriangle(w0, w1, w2, clip, sink);
+
+            // 裁剪后把原本被挡住的面也画出来：同一三角形反向绕序 + 反向法线再写一份（内壁）
+            if (backFaces)
+            {
+                ScopeVertex r0 = Flip(w0);
+                ScopeVertex r1 = Flip(w1);
+                ScopeVertex r2 = Flip(w2);
+                ScopeVertexClipper.ClipTriangle(r0, r2, r1, clip, sink);
+            }
+        }
+    }
+
     private static ScopeVertex Flip(in ScopeVertex v) =>
         new(v.Position, -v.Normal, v.Color, v.UV);
 

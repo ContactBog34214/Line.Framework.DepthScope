@@ -37,7 +37,9 @@ public sealed class ScopeView : UIContainer
     private InputManager inputSource;
     private float resolutionScale = 1f;
     private float renderDistance = 0f;
+    private float renderDistanceFade = 0f;
     private float lastRenderDistance = float.NaN;
+    private float lastRenderDistanceFade = float.NaN;
     private bool rgss;
     private bool asyncRender = true;
     private bool continuous;
@@ -117,6 +119,26 @@ public sealed class ScopeView : UIContainer
             if (renderDistance == v)
                 return;
             renderDistance = v;
+            dirty = true;
+        }
+    }
+
+    /// <summary>
+    /// 渲染视距的淡出距离（世界单位；默认 0 = 硬裁）。
+    /// <para>
+    /// 大于 0 时，视距之外再多渲染这么远的一条带：透明度从视距边界的 1 线性淡出到
+    /// 外边界（视距 + 淡出距离）的 0；这部分顶点会走透明混合。
+    /// </para>
+    /// </summary>
+    public float RenderDistanceFade
+    {
+        get => renderDistanceFade;
+        set
+        {
+            float v = MathF.Max(value, 0f);
+            if (renderDistanceFade == v)
+                return;
+            renderDistanceFade = v;
             dirty = true;
         }
     }
@@ -285,6 +307,8 @@ public sealed class ScopeView : UIContainer
             return true;
         if (lastRenderDistance != renderDistance)
             return true;
+        if (lastRenderDistanceFade != renderDistanceFade)
+            return true;
         if (lastScopeVersion != scope.Version)
             return true;
         if (lastCameraVersion != cam.Version)
@@ -315,7 +339,8 @@ public sealed class ScopeView : UIContainer
                 rgss,
                 scale,
                 Context,
-                renderDistance
+                renderDistance,
+                renderDistanceFade
             )
         )
             return;
@@ -325,6 +350,7 @@ public sealed class ScopeView : UIContainer
         lastPixelSize = pixelSize;
         lastResolutionScale = resolutionScale;
         lastRenderDistance = renderDistance;
+        lastRenderDistanceFade = renderDistanceFade;
         lastViewContext = Context;
         dirty = false;
     }

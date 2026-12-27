@@ -53,6 +53,9 @@ public readonly struct ScopeClipVolume
         ]);
     }
 
+    /// <summary>单个裁剪平面构成的裁剪区（内部 = <c>Dot(Normal, p) &lt;= Offset</c>）。</summary>
+    public static ScopeClipVolume FromPlane(ScopeClipPlane plane) => new([plane]);
+
     /// <summary>由中心 + 尺寸构造轴对齐盒。</summary>
     public static ScopeClipVolume FromBox(Vector3d center, double sizeX, double sizeY, double sizeZ) =>
         FromBox(center, new Vector3d(sizeX * 0.5d, sizeY * 0.5d, sizeZ * 0.5d));
