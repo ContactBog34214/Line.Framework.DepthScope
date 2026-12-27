@@ -25,18 +25,35 @@ public abstract class ScopeObject
     /// <summary>名称（调试 / 查找用）。</summary>
     public string Name { get; set; }
 
+    private ScopeContainer _parent;
+
     /// <summary>所属容器；<c>null</c> 表示尚未挂到任何容器。</summary>
-    public ScopeContainer Parent { get; internal set; }
+    public ScopeContainer Parent
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return _parent;
+        }
+        internal set
+        {
+            lock (FrameworkSync.Gate)
+                _parent = value;
+        }
+    }
 
     /// <summary>本对象所属的根 <see cref="Scope"/>（沿父链找）；未挂在任何 Scope 下时为 <c>null</c>。</summary>
     public Scope RootScope
     {
         get
         {
-            for (var c = this as ScopeContainer ?? Parent; c != null; c = c.Parent)
-                if (c is Scope s)
-                    return s;
-            return null;
+            lock (FrameworkSync.Gate)
+            {
+                for (var c = this as ScopeContainer ?? Parent; c != null; c = c.Parent)
+                    if (c is Scope s)
+                        return s;
+                return null;
+            }
         }
     }
 
@@ -53,16 +70,23 @@ public abstract class ScopeObject
     /// <summary>本地位置（相对父容器原点）。</summary>
     public DynamicValue<Vector3d> Position
     {
-        get => position;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return position;
+        }
         set
         {
-            if (ReferenceEquals(position, value))
-                return;
-            if (position != null)
-                position.OnChange -= HandleChanged;
-            position = value ?? new(Vector3d.Zero);
-            position.OnChange += HandleChanged;
-            NotifyChanged();
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(position, value))
+                    return;
+                if (position != null)
+                    position.OnChange -= HandleChanged;
+                position = value ?? new(Vector3d.Zero);
+                position.OnChange += HandleChanged;
+                NotifyChanged();
+            }
         }
     }
 
@@ -75,68 +99,100 @@ public abstract class ScopeObject
     /// </summary>
     public DynamicValue<Vector3d> Rotation
     {
-        get => rotation;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return rotation;
+        }
         set
         {
-            if (ReferenceEquals(rotation, value))
-                return;
-            if (rotation != null)
-                rotation.OnChange -= HandleChanged;
-            rotation = value ?? new(Vector3d.Zero);
-            rotation.OnChange += HandleChanged;
-            NotifyChanged();
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(rotation, value))
+                    return;
+                if (rotation != null)
+                    rotation.OnChange -= HandleChanged;
+                rotation = value ?? new(Vector3d.Zero);
+                rotation.OnChange += HandleChanged;
+                NotifyChanged();
+            }
         }
     }
 
     /// <summary>本地缩放（普通倍数，同时作用于自身几何与子对象的位置）。</summary>
     public DynamicValue<Vector3d> Scale
     {
-        get => scale;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return scale;
+        }
         set
         {
-            if (ReferenceEquals(scale, value))
-                return;
-            if (scale != null)
-                scale.OnChange -= HandleChanged;
-            scale = value ?? new(Vector3d.One);
-            scale.OnChange += HandleChanged;
-            NotifyChanged();
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(scale, value))
+                    return;
+                if (scale != null)
+                    scale.OnChange -= HandleChanged;
+                scale = value ?? new(Vector3d.One);
+                scale.OnChange += HandleChanged;
+                NotifyChanged();
+            }
         }
     }
 
     /// <summary>是否可见（不可见的整棵子树不参与绘制）。</summary>
     public DynamicValue<bool> Visible
     {
-        get => visible;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return visible;
+        }
         set
         {
-            if (ReferenceEquals(visible, value))
-                return;
-            if (visible != null)
-                visible.OnChange -= HandleChanged;
-            visible = value ?? new(true, false);
-            visible.OnChange += HandleChanged;
-            NotifyChanged();
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(visible, value))
+                    return;
+                if (visible != null)
+                    visible.OnChange -= HandleChanged;
+                visible = value ?? new(true, false);
+                visible.OnChange += HandleChanged;
+                NotifyChanged();
+            }
         }
     }
 
     /// <summary>自身不透明度（沿父链累乘后乘进顶点 alpha，合并时夹到 0..1）。</summary>
     public DynamicValue<float> Opacity
     {
-        get => opacity;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return opacity;
+        }
         set
         {
-            if (ReferenceEquals(opacity, value))
-                return;
-            if (opacity != null)
-                opacity.OnChange -= HandleChanged;
-            opacity = value ?? new(1f);
-            opacity.OnChange += HandleChanged;
-            NotifyChanged();
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(opacity, value))
+                    return;
+                if (opacity != null)
+                    opacity.OnChange -= HandleChanged;
+                opacity = value ?? new(1f);
+                opacity.OnChange += HandleChanged;
+                NotifyChanged();
+            }
         }
     }
 
-    private void HandleChanged<T>(T _) => NotifyChanged();
+    private void HandleChanged<T>(T _)
+    {
+        lock (FrameworkSync.Gate)
+            NotifyChanged();
+    }
 
     private ScopeMaterial material;
     private ScopeMaterial subscribedMaterial;
@@ -146,36 +202,53 @@ public abstract class ScopeObject
     /// </summary>
     public ScopeMaterial Material
     {
-        get => material;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return material;
+        }
         set
         {
-            if (ReferenceEquals(material, value))
-                return;
-            if (subscribedMaterial != null)
-                subscribedMaterial.Changed -= HandleMaterialChanged;
-            material = value;
-            subscribedMaterial = value;
-            if (subscribedMaterial != null)
-                subscribedMaterial.Changed += HandleMaterialChanged;
-            NotifyChanged();
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(material, value))
+                    return;
+                if (subscribedMaterial != null)
+                    subscribedMaterial.Changed -= HandleMaterialChanged;
+                material = value;
+                subscribedMaterial = value;
+                if (subscribedMaterial != null)
+                    subscribedMaterial.Changed += HandleMaterialChanged;
+                NotifyChanged();
+            }
         }
     }
 
-    private void HandleMaterialChanged(ScopeMaterial m) => NotifyChanged();
+    private void HandleMaterialChanged(ScopeMaterial m)
+    {
+        lock (FrameworkSync.Gate)
+            NotifyChanged();
+    }
 
     /// <summary>本地 → 父空间的变换矩阵（缩放 → 旋转 → 平移，双精度）。</summary>
-    public Matrix4x4d GetLocalMatrix() =>
-        Matrix4x4d.CreateScale(scale.Value)
-        * RotationFromEuler(rotation.Value)
-        * Matrix4x4d.CreateTranslation(position.Value);
+    public Matrix4x4d GetLocalMatrix()
+    {
+        lock (FrameworkSync.Gate)
+            return Matrix4x4d.CreateScale(scale.Value)
+                * RotationFromEuler(rotation.Value)
+                * Matrix4x4d.CreateTranslation(position.Value);
+    }
 
     /// <summary>世界矩阵（本地 → 世界：沿父链把各级局部矩阵乘起来，双精度）。</summary>
     public Matrix4x4d GetWorldMatrix()
     {
-        Matrix4x4d world = GetLocalMatrix();
-        for (var p = Parent; p != null; p = p.Parent)
-            world *= p.GetLocalMatrix();
-        return world;
+        lock (FrameworkSync.Gate)
+        {
+            Matrix4x4d world = GetLocalMatrix();
+            for (var p = Parent; p != null; p = p.Parent)
+                world *= p.GetLocalMatrix();
+            return world;
+        }
     }
 
     #region 布局管线
@@ -187,12 +260,27 @@ public abstract class ScopeObject
     /// 顶点管线只读这份缓存，不再自己沿父链乘矩阵。
     /// </para>
     /// </summary>
-    public Matrix4x4d WorldMatrix { get; private set; } = Matrix4x4d.Identity;
+    private Matrix4x4d worldMatrix = Matrix4x4d.Identity;
+
+    public Matrix4x4d WorldMatrix
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return worldMatrix;
+        }
+        private set
+        {
+            lock (FrameworkSync.Gate)
+                worldMatrix = value;
+        }
+    }
 
     /// <summary>布局：由父级世界矩阵推出本对象的世界矩阵（容器会被 <c>ScopeContainer</c> 覆写以递归子级）。</summary>
     internal virtual void UpdateLayout(in Matrix4x4d parentWorld)
     {
-        WorldMatrix = GetLocalMatrix() * parentWorld;
+        lock (FrameworkSync.Gate)
+            worldMatrix = GetLocalMatrix() * parentWorld;
     }
 
     #endregion
@@ -217,9 +305,23 @@ public abstract class ScopeObject
     /// <summary>
     /// 本对象的输入管理器（懒创建，父级自动成为它的 parent —— 沿父链组成与 UI 同构的输入树）。
     /// </summary>
-    public ScopeInputManager Input => input ??= CreateInput();
+    public ScopeInputManager Input
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return input ??= CreateInput();
+        }
+    }
 
-    internal ScopeInputManager InputIfCreated => input;
+    internal ScopeInputManager InputIfCreated
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return input;
+        }
+    }
 
     private ScopeInputManager CreateInput()
     {
@@ -229,7 +331,11 @@ public abstract class ScopeObject
     }
 
     /// <summary>父级变化时把已创建的管理器挂到新的父级下。</summary>
-    internal void ReparentInput() => input?.SetParent(Parent?.Input);
+    internal void ReparentInput()
+    {
+        lock (FrameworkSync.Gate)
+            input?.SetParent(Parent?.Input);
+    }
 
     /// <summary>
     /// 候选命中的补充判定（对应 UI 控件的 <c>HitTest(local, size)</c>）：
@@ -246,15 +352,21 @@ public abstract class ScopeObject
     /// </summary>
     public virtual bool TryPick(in ScopeRay localRay, out ScopeHit hit)
     {
-        hit = default;
-        if (!built)
-            EnsureContent(default);
+        lock (FrameworkSync.Gate)
+            return TryPickCore(localRay, out hit);
+    }
 
-        if (localVertices.Count == 0)
+    private bool TryPickCore(in ScopeRay localRay, out ScopeHit hit)
+    {
+        hit = default;
+        EnsureContent(default);
+
+        var snap = content;
+        if (snap == null || snap.Vertices.Length == 0)
             return false;
 
-        Vector3d min = boundsMin;
-        Vector3d max = boundsMax;
+        Vector3d min = snap.Min;
+        Vector3d max = snap.Max;
 
         // 退化的轴（例如纯平面）给一点厚度，避免除 0
         const double Eps = 1e-6;
@@ -329,28 +441,47 @@ public abstract class ScopeObject
 
     #region 内容缓存
 
+    private long contentVersion;
+
     /// <summary>内容版本号：任何使本地顶点失效的自身变化都应让它 +1。</summary>
-    public long ContentVersion { get; private set; }
+    public long ContentVersion
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return contentVersion;
+        }
+    }
 
     /// <summary>让内容缓存失效（版本号 +1 并通知根 Scope）。</summary>
     protected void InvalidateContent()
     {
-        ContentVersion++;
-        NotifyChanged();
+        lock (FrameworkSync.Gate)
+        {
+            contentVersion++;
+            NotifyChanged();
+        }
     }
 
     /// <summary>手工通知“我变了”：沿父链冒泡到 Scope，触发 ScopeView 重渲。</summary>
     public virtual void NotifyChanged()
     {
-        Parent?.NotifyChanged();
+        lock (FrameworkSync.Gate)
+            Parent?.NotifyChanged();
+    }
+
+    private sealed class ContentSnapshot
+    {
+        public ScopeVertex[] Vertices;
+        public Vector3d Min;
+        public Vector3d Max;
     }
 
     private readonly ScopeVertexSink localVertices = new();
+    private volatile ContentSnapshot content;
     private long builtVersion = -1;
     private bool built;
     private ScopeBuildContext lastContext;
-    private Vector3d boundsMin;
-    private Vector3d boundsMax;
 
     /// <summary>
     /// 从上下文取环境能力（例如 <see cref="Line.Framework.Resource.IResourceProvider"/> 资源管理器）。
@@ -367,6 +498,12 @@ public abstract class ScopeObject
     /// </para>
     /// </summary>
     public bool TryGetCapability<T>(in ScopeBuildContext context, out T value, string consumer = null)
+    {
+        lock (FrameworkSync.Gate)
+            return TryGetCapabilityCore(context, out value, consumer);
+    }
+
+    private bool TryGetCapabilityCore<T>(in ScopeBuildContext context, out T value, string consumer)
     {
         var container = this as ScopeContainer ?? Parent;
         if (container != null && container.Context.TryGet<T>(out value))
@@ -406,51 +543,64 @@ public abstract class ScopeObject
     /// <summary>确认本地顶点缓存是最新的（渲染器合并前调用）。</summary>
     public void EnsureContent(ScopeBuildContext context)
     {
-        if (
-            built
-            && builtVersion == ContentVersion
-            && (!DependsOnBuildContext || lastContext == context)
-        )
-            return;
-
-        localVertices.Clear();
-        BuildContent(localVertices, context);
-        lastContext = context;
-        builtVersion = ContentVersion;
-        built = true;
-
-        // 本地包围盒由顶点自动求出（没有内容时中心=原点、半径为 0）。
-        if (localVertices.Count == 0)
+        lock (FrameworkSync.Gate)
         {
-            boundsMin = Vector3d.Zero;
-            boundsMax = Vector3d.Zero;
-            return;
-        }
+            if (
+                built
+                && builtVersion == contentVersion
+                && (!DependsOnBuildContext || lastContext == context)
+            )
+                return;
 
-        var span = localVertices.Span;
-        Vector3d min = span[0].Position;
-        Vector3d max = span[0].Position;
-        for (int i = 1; i < span.Length; i++)
-        {
-            Vector3d p = span[i].Position;
-            min = new Vector3d(Math.Min(min.X, p.X), Math.Min(min.Y, p.Y), Math.Min(min.Z, p.Z));
-            max = new Vector3d(Math.Max(max.X, p.X), Math.Max(max.Y, p.Y), Math.Max(max.Z, p.Z));
+            localVertices.Clear();
+            BuildContent(localVertices, context);
+            lastContext = context;
+            builtVersion = contentVersion;
+            built = true;
+
+            // 本地包围盒由顶点自动求出（没有内容时中心=原点、半径为 0）。
+            var span = localVertices.SpanRaw;
+            var snapshot = new ContentSnapshot
+            {
+                Vertices = span.ToArray(),
+                Min = Vector3d.Zero,
+                Max = Vector3d.Zero,
+            };
+            if (span.Length > 0)
+            {
+                Vector3d min = span[0].Position;
+                Vector3d max = span[0].Position;
+                for (int i = 1; i < span.Length; i++)
+                {
+                    Vector3d p = span[i].Position;
+                    min = new Vector3d(Math.Min(min.X, p.X), Math.Min(min.Y, p.Y), Math.Min(min.Z, p.Z));
+                    max = new Vector3d(Math.Max(max.X, p.X), Math.Max(max.Y, p.Y), Math.Max(max.Z, p.Z));
+                }
+                snapshot.Min = min;
+                snapshot.Max = max;
+            }
+            content = snapshot;
         }
-        boundsMin = min;
-        boundsMax = max;
     }
 
-    /// <summary>本地空间顶点（调用前需已 <see cref="EnsureContent"/>）。</summary>
-    public ReadOnlySpan<ScopeVertex> LocalVertices => localVertices.Span;
+    /// <summary>本地空间顶点快照（线程安全；调用前需已 <see cref="EnsureContent"/>）。</summary>
+    public ReadOnlySpan<ScopeVertex> LocalVertices => content?.Vertices ?? [];
 
     /// <summary>本地包围盒中心。</summary>
-    public Vector3d LocalCenter => (boundsMin + boundsMax) * 0.5d;
+    public Vector3d LocalCenter
+    {
+        get
+        {
+            var snap = content;
+            return snap == null ? Vector3d.Zero : (snap.Min + snap.Max) * 0.5d;
+        }
+    }
 
     /// <summary>本地包围盒最小角（调用前需已 <see cref="EnsureContent"/>）。</summary>
-    public Vector3d LocalBoundsMin => boundsMin;
+    public Vector3d LocalBoundsMin => content?.Min ?? Vector3d.Zero;
 
     /// <summary>本地包围盒最大角（调用前需已 <see cref="EnsureContent"/>）。</summary>
-    public Vector3d LocalBoundsMax => boundsMax;
+    public Vector3d LocalBoundsMax => content?.Max ?? Vector3d.Zero;
 
     #endregion
 }

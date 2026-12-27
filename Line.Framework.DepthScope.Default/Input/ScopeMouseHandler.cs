@@ -28,10 +28,38 @@ public class ScopeMouseHandler : MouseHandler
     public ScopeInputContext Context => ctx;
 
     /// <summary>指针（射线）当前是否压在所属对象上（不含按下捕获）。</summary>
-    public bool Hovered { get; private set; }
+    private bool hovered;
+
+    public bool Hovered
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return hovered;
+        }
+        private set
+        {
+            lock (FrameworkSync.Gate)
+                hovered = value;
+        }
+    }
 
     /// <summary>最近一次命中（Hovered 或按下捕获期间有效）。</summary>
-    public ScopeHit LastHit { get; private set; }
+    private ScopeHit lastHit;
+
+    public ScopeHit LastHit
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return lastHit;
+        }
+        private set
+        {
+            lock (FrameworkSync.Gate)
+                lastHit = value;
+        }
+    }
 
     /// <summary>指针在对象上移动。</summary>
     public event Action<ScopeMouseHandler, ScopeHit> HitMove;

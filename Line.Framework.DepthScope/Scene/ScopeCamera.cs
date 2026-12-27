@@ -20,21 +20,35 @@ public sealed class ScopeCamera
     private DynamicValue<float> far = new(10000f);
 
     /// <summary>本相机的版本号：参数每变一次 +1。</summary>
-    public long Version => version;
+    public long Version
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return version;
+        }
+    }
 
     /// <summary>世界空间位置。</summary>
     public DynamicValue<Vector3d> Position
     {
-        get => position;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return position;
+        }
         set
         {
-            if (ReferenceEquals(position, value))
-                return;
-            if (position != null)
-                position.OnChange -= HandleChanged;
-            position = value ?? new(Vector3d.Zero);
-            position.OnChange += HandleChanged;
-            version++;
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(position, value))
+                    return;
+                if (position != null)
+                    position.OnChange -= HandleChanged;
+                position = value ?? new(Vector3d.Zero);
+                position.OnChange += HandleChanged;
+                version++;
+            }
         }
     }
 
@@ -44,68 +58,100 @@ public sealed class ScopeCamera
     /// </summary>
     public DynamicValue<Vector3d> Rotation
     {
-        get => rotation;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return rotation;
+        }
         set
         {
-            if (ReferenceEquals(rotation, value))
-                return;
-            if (rotation != null)
-                rotation.OnChange -= HandleChanged;
-            rotation = value ?? new(Vector3d.Zero);
-            rotation.OnChange += HandleChanged;
-            version++;
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(rotation, value))
+                    return;
+                if (rotation != null)
+                    rotation.OnChange -= HandleChanged;
+                rotation = value ?? new(Vector3d.Zero);
+                rotation.OnChange += HandleChanged;
+                version++;
+            }
         }
     }
 
     /// <summary>纵向视场角（度，取值时会夹到 1..179）。</summary>
     public DynamicValue<float> FieldOfView
     {
-        get => fieldOfView;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return fieldOfView;
+        }
         set
         {
-            if (ReferenceEquals(fieldOfView, value))
-                return;
-            if (fieldOfView != null)
-                fieldOfView.OnChange -= HandleChanged;
-            fieldOfView = value ?? new(60f);
-            fieldOfView.OnChange += HandleChanged;
-            version++;
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(fieldOfView, value))
+                    return;
+                if (fieldOfView != null)
+                    fieldOfView.OnChange -= HandleChanged;
+                fieldOfView = value ?? new(60f);
+                fieldOfView.OnChange += HandleChanged;
+                version++;
+            }
         }
     }
 
     /// <summary>近裁剪面距离（与 Scope 坐标同单位，取值时至少 0.001）。</summary>
     public DynamicValue<float> Near
     {
-        get => near;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return near;
+        }
         set
         {
-            if (ReferenceEquals(near, value))
-                return;
-            if (near != null)
-                near.OnChange -= HandleChanged;
-            near = value ?? new(1f);
-            near.OnChange += HandleChanged;
-            version++;
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(near, value))
+                    return;
+                if (near != null)
+                    near.OnChange -= HandleChanged;
+                near = value ?? new(1f);
+                near.OnChange += HandleChanged;
+                version++;
+            }
         }
     }
 
     /// <summary>远裁剪面距离（取值时保证大于 <see cref="Near"/>）。</summary>
     public DynamicValue<float> Far
     {
-        get => far;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return far;
+        }
         set
         {
-            if (ReferenceEquals(far, value))
-                return;
-            if (far != null)
-                far.OnChange -= HandleChanged;
-            far = value ?? new(10000f);
-            far.OnChange += HandleChanged;
-            version++;
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(far, value))
+                    return;
+                if (far != null)
+                    far.OnChange -= HandleChanged;
+                far = value ?? new(10000f);
+                far.OnChange += HandleChanged;
+                version++;
+            }
         }
     }
 
-    private void HandleChanged<T>(T _) => version++;
+    private void HandleChanged<T>(T _)
+    {
+        lock (FrameworkSync.Gate)
+            version++;
+    }
 
     /// <summary>
     /// 相机朝向（世界空间单位向量）。默认（旋转为零）时是 +Z（朝屏幕里）。
@@ -114,21 +160,32 @@ public sealed class ScopeCamera
     {
         get
         {
-            // 与 GetWorldMatrix 共用同一个旋转矩阵，避免两处公式各写各的
-            Vector3d f = Vector3d.TransformNormal(
-                Vector3d.UnitZ,
-                ScopeObject.RotationFromEuler(rotation.Value)
-            );
-            return f.Normalized();
+            lock (FrameworkSync.Gate)
+            {
+                // 与 GetWorldMatrix 共用同一个旋转矩阵，避免两处公式各写各的
+                Vector3d f = Vector3d.TransformNormal(
+                    Vector3d.UnitZ,
+                    ScopeObject.RotationFromEuler(rotation.Value)
+                );
+                return f.Normalized();
+            }
         }
     }
 
     /// <summary>相机世界矩阵（仅平移与旋转，无缩放；双精度）。</summary>
-    public Matrix4x4d GetWorldMatrix() =>
-        ScopeObject.RotationFromEuler(rotation.Value) * Matrix4x4d.CreateTranslation(position.Value);
+    public Matrix4x4d GetWorldMatrix()
+    {
+        lock (FrameworkSync.Gate)
+            return ScopeObject.RotationFromEuler(rotation.Value)
+                * Matrix4x4d.CreateTranslation(position.Value);
+    }
 
     /// <summary>只有旋转的相机矩阵（双精度，不含平移）。</summary>
-    private Matrix4x4d GetRotationOnlyWorld() => ScopeObject.RotationFromEuler(rotation.Value);
+    private Matrix4x4d GetRotationOnlyWorld()
+    {
+        lock (FrameworkSync.Gate)
+            return ScopeObject.RotationFromEuler(rotation.Value);
+    }
 
     /// <summary>
     /// 投影矩阵（双精度；深度 0..1，NDC y 向上，只含投影不含相机旋转/平移）。
@@ -136,6 +193,8 @@ public sealed class ScopeCamera
     /// </summary>
     public Matrix4x4d GetProjectionD(Vector2 viewportSize, double? farOverride = null)
     {
+        lock (FrameworkSync.Gate)
+        {
         float aspect = viewportSize.Y > 0.001f ? viewportSize.X / viewportSize.Y : 1f;
         float fov = Math.Clamp(fieldOfView.Value, 1f, 179f);
         double n = MathF.Max(near.Value, 0.001f);
@@ -155,6 +214,7 @@ public sealed class ScopeCamera
             M43 = -n * f / (f - n),
             M44 = 0d,
         };
+        }
     }
 
     /// <summary>
@@ -163,15 +223,21 @@ public sealed class ScopeCamera
     /// </summary>
     public Matrix4x4d GetViewProjectionD(Vector2 viewportSize, double? farOverride = null)
     {
-        Matrix4x4d world = GetWorldMatrix();
-        if (!Matrix4x4d.Invert(world, out var view))
-            view = Matrix4x4d.Identity;
-        return view * GetProjectionD(viewportSize, farOverride);
+        lock (FrameworkSync.Gate)
+        {
+            Matrix4x4d world = GetWorldMatrix();
+            if (!Matrix4x4d.Invert(world, out var view))
+                view = Matrix4x4d.Identity;
+            return view * GetProjectionD(viewportSize, farOverride);
+        }
     }
 
     /// <summary>视图 × 投影矩阵（float，行向量约定）。视口尺寸决定投影宽高比。</summary>
-    public Matrix4x4 GetViewProjection(Vector2 viewportSize) =>
-        GetViewProjectionD(viewportSize).ToFloat();
+    public Matrix4x4 GetViewProjection(Vector2 viewportSize)
+    {
+        lock (FrameworkSync.Gate)
+            return GetViewProjectionD(viewportSize).ToFloat();
+    }
 
     /// <summary>
     /// 相机相对渲染用的 视图 × 投影 矩阵（float）：矩阵<b>不含相机平移</b> ——
@@ -183,10 +249,13 @@ public sealed class ScopeCamera
         double? farOverride = null
     )
     {
-        Matrix4x4d rot = GetRotationOnlyWorld();
-        if (!Matrix4x4d.Invert(rot, out var viewRot))
-            viewRot = Matrix4x4d.Identity;
-        return (viewRot * GetProjectionD(viewportSize, farOverride)).ToFloat();
+        lock (FrameworkSync.Gate)
+        {
+            Matrix4x4d rot = GetRotationOnlyWorld();
+            if (!Matrix4x4d.Invert(rot, out var viewRot))
+                viewRot = Matrix4x4d.Identity;
+            return (viewRot * GetProjectionD(viewportSize, farOverride)).ToFloat();
+        }
     }
 
     /// <summary>
@@ -197,6 +266,16 @@ public sealed class ScopeCamera
     /// </para>
     /// </summary>
     public bool TryProject(
+        Vector2 viewportSize,
+        Vector3d worldPosition,
+        out Vector2 viewportPoint
+    )
+    {
+        lock (FrameworkSync.Gate)
+            return TryProjectCore(viewportSize, worldPosition, out viewportPoint);
+    }
+
+    private bool TryProjectCore(
         Vector2 viewportSize,
         Vector3d worldPosition,
         out Vector2 viewportPoint
@@ -233,6 +312,12 @@ public sealed class ScopeCamera
     /// <param name="viewportSize">视口像素尺寸（决定投影宽高比，要和渲染时一致）</param>
     /// <param name="ray">世界射线</param>
     public bool TryUnproject(Vector2 viewportPoint, Vector2 viewportSize, out ScopeRay ray)
+    {
+        lock (FrameworkSync.Gate)
+            return TryUnprojectCore(viewportPoint, viewportSize, out ray);
+    }
+
+    private bool TryUnprojectCore(Vector2 viewportPoint, Vector2 viewportSize, out ScopeRay ray)
     {
         ray = default;
         if (viewportSize.X <= 0f || viewportSize.Y <= 0f)

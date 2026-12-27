@@ -43,6 +43,12 @@ public sealed class ScopeBox : ScopeObject
     /// <summary>给某一面指定材质（<c>null</c> 清除该面的覆盖）。</summary>
     public void SetFaceMaterial(int face, ScopeMaterial material)
     {
+        lock (FrameworkSync.Gate)
+            SetFaceMaterialCore(face, material);
+    }
+
+    private void SetFaceMaterialCore(int face, ScopeMaterial material)
+    {
         if (face < 0 || face >= FaceMaterials.Length)
             throw new ArgumentOutOfRangeException(nameof(face));
 
@@ -55,6 +61,12 @@ public sealed class ScopeBox : ScopeObject
 
     /// <inheritdoc/>
     public override ScopeMaterial GetVertexMaterial(int vertexIndex)
+    {
+        lock (FrameworkSync.Gate)
+            return GetVertexMaterialCore(vertexIndex);
+    }
+
+    private ScopeMaterial GetVertexMaterialCore(int vertexIndex)
     {
         int face = vertexIndex / 6; // 每个面写 6 个顶点（Quad = 2 个三角形）
         return face >= 0 && face < FaceMaterials.Length ? FaceMaterials[face] : null;

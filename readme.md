@@ -21,6 +21,7 @@ The core library only contains the scene model and its contracts; default implem
 
 ## Docs
 
+- [Wiki](wiki/Home.md) — 英文 Wiki（与 framework Wiki 同风格，可直接作为 GitHub Wiki 页面源）
 - [docs/architecture.md](docs/architecture.md) — 架构：分层、场景树、布局/顶点管线、3D Clip、拾取与输入
 - [docs/rendering.md](docs/rendering.md) — 渲染管线：延迟渲染、光照、阴影、后处理、渲染视距、显存
 

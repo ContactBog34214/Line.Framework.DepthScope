@@ -45,35 +45,105 @@ public sealed class ScopeInputManager
     public InputManager Manager { get; }
 
     /// <summary>父级输入管理器；根节点为 <c>null</c>。</summary>
-    public ScopeInputManager Parent { get; private set; }
+    private ScopeInputManager _parent;
+
+    public ScopeInputManager Parent
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return _parent;
+        }
+        private set
+        {
+            lock (FrameworkSync.Gate)
+                _parent = value;
+        }
+    }
 
     /// <summary>已创建的子级管理器。</summary>
     public IReadOnlyList<ScopeInputManager> Children
     {
         get
         {
-            lock (childGate)
+            lock (FrameworkSync.Gate)
                 return children.ToArray();
         }
     }
 
     /// <summary>根级接入的坐标缩放（窗口/UI 空间 → 本树用的坐标）。</summary>
-    public float IngressScale { get; set; } = 1f;
+    private float _ingressScale = 1f;
+
+    public float IngressScale
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return _ingressScale;
+        }
+        set
+        {
+            lock (FrameworkSync.Gate)
+                _ingressScale = value;
+        }
+    }
 
     /// <summary>只接收本级处理器声明能处理的事件。</summary>
-    public bool OnlyHandledEvents { get; set; }
+    private bool _onlyHandledEvents;
+
+    public bool OnlyHandledEvents
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return _onlyHandledEvents;
+        }
+        set
+        {
+            lock (FrameworkSync.Gate)
+                _onlyHandledEvents = value;
+        }
+    }
 
     /// <summary>是否接收某个事件；返回 false 时本级及其子树都收不到。</summary>
-    public Func<ScopeInputManager, IWindowEvent, bool> AcceptEvent { get; set; }
+    private Func<ScopeInputManager, IWindowEvent, bool> _acceptEvent;
+
+    public Func<ScopeInputManager, IWindowEvent, bool> AcceptEvent
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return _acceptEvent;
+        }
+        set
+        {
+            lock (FrameworkSync.Gate)
+                _acceptEvent = value;
+        }
+    }
 
     /// <summary>
     /// 当前 UI 指针坐标：有 pointerPosition 提供者时用它（实时虚拟指针，程序改光标位置也能立刻反映），
     /// 否则退回最近一次事件的坐标。
     /// </summary>
-    public Vector2 PointerPoint => pointerPosition?.Invoke() ?? pointerPoint;
+    public Vector2 PointerPoint
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return pointerPosition?.Invoke() ?? pointerPoint;
+        }
+    }
 
     /// <summary>是否已经能拿到指针位置（收到过事件，或提供了 pointerPosition）。</summary>
-    public bool HasPointer => hasPointer || pointerPosition != null;
+    public bool HasPointer
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return hasPointer || pointerPosition != null;
+        }
+    }
 
     /// <summary>
     /// 把根管理器接到输入源上：订阅 <see cref="InputManager.RawEvent"/>，
@@ -90,36 +160,45 @@ public sealed class ScopeInputManager
         Func<Vector2?> pointerPosition = null
     )
     {
-        IngressScale = ingressScale;
-        this.pointerPosition = pointerPosition;
-        this.rayLookup = rayLookup;
+        lock (FrameworkSync.Gate)
+        {
+            IngressScale = ingressScale;
+            this.pointerPosition = pointerPosition;
+            this.rayLookup = rayLookup;
 
-        if (ReferenceEquals(this.source, source))
-            return;
+            if (ReferenceEquals(this.source, source))
+                return;
 
-        Disconnect();
-        this.source = source;
-        if (source != null)
-            source.RawEvent += HandleSourceEvent;
+            Disconnect();
+            this.source = source;
+            if (source != null)
+                source.RawEvent += HandleSourceEvent;
+        }
     }
 
     /// <summary>断开输入源。</summary>
     public void Disconnect()
     {
-        if (source == null)
-            return;
-        source.RawEvent -= HandleSourceEvent;
-        source = null;
+        lock (FrameworkSync.Gate)
+        {
+            if (source == null)
+                return;
+            source.RawEvent -= HandleSourceEvent;
+            source = null;
+        }
     }
 
     /// <summary>挂到父级管理器下；传 <c>null</c> 表示成为根。</summary>
     public void SetParent(ScopeInputManager parent)
     {
-        if (ReferenceEquals(Parent, parent))
-            return;
-        Parent?.RemoveChild(this);
-        Parent = parent;
-        parent?.AddChild(this);
+        lock (FrameworkSync.Gate)
+        {
+            if (ReferenceEquals(Parent, parent))
+                return;
+            Parent?.RemoveChild(this);
+            Parent = parent;
+            parent?.AddChild(this);
+        }
     }
 
     /// <summary>本级或任一子级是否需要这个事件。</summary>
@@ -127,12 +206,15 @@ public sealed class ScopeInputManager
     {
         if (evt == null)
             return false;
-        if (!OnlyHandledEvents || Manager.HandlesEvent(evt))
-            return true;
-        foreach (var child in Children)
-            if (child.InterestedIn(evt))
+        lock (FrameworkSync.Gate)
+        {
+            if (!OnlyHandledEvents || Manager.HandlesEvent(evt))
                 return true;
-        return false;
+            foreach (var child in Children)
+                if (child.InterestedIn(evt))
+                    return true;
+            return false;
+        }
     }
 
     /// <summary>分发一个事件：本级处理器 → 所有接受事件的子级。</summary>
@@ -140,21 +222,23 @@ public sealed class ScopeInputManager
     {
         if (evt == null)
             return false;
-
-        if (AcceptEvent is { } accept && !accept(this, evt))
-            return false;
-
-        bool localWanted = !OnlyHandledEvents || Manager.HandlesEvent(evt);
-        bool handled = localWanted && Manager.TryDispatch(evt);
-
-        foreach (var child in Children)
+        lock (FrameworkSync.Gate)
         {
-            if (!child.InterestedIn(evt))
-                continue;
-            child.Dispatch(evt);
-        }
+            if (AcceptEvent is { } accept && !accept(this, evt))
+                return false;
 
-        return handled;
+            bool localWanted = !OnlyHandledEvents || Manager.HandlesEvent(evt);
+            bool handled = localWanted && Manager.TryDispatch(evt);
+
+            foreach (var child in Children)
+            {
+                if (!child.InterestedIn(evt))
+                    continue;
+                child.Dispatch(evt);
+            }
+
+            return handled;
+        }
     }
 
     /// <summary>
@@ -167,50 +251,56 @@ public sealed class ScopeInputManager
     /// </summary>
     public bool TryGetPointerRay(out ScopeRay ray)
     {
-        ray = default;
+        lock (FrameworkSync.Gate)
+        {
+            ray = default;
 
-        var m = this;
-        while (m != null && (m.rayLookup == null || !m.HasPointer))
-            m = m.Parent;
+            var m = this;
+            while (m != null && (m.rayLookup == null || !m.HasPointer))
+                m = m.Parent;
 
-        if (m == null)
-            return false;
+            if (m == null)
+                return false;
 
-        return m.rayLookup(m.PointerPoint, out ray);
+            return m.rayLookup(m.PointerPoint, out ray);
+        }
     }
 
     private void HandleSourceEvent(IWindowEvent evt)
     {
-        // 窗口/UI 坐标 → UI 空间（与 UI 的 UIInputManager 用同一套换算）
-        IWindowEvent scaled = UIEventTransform.Scale(evt, IngressScale, pointerPosition);
-
-        pointerPoint = scaled switch
+        lock (FrameworkSync.Gate)
         {
-            Line.Framework.IO.Events.MouseMotionEvent m => m.Position,
-            Line.Framework.IO.Events.MouseButtonEvent b => b.Position,
-            Line.Framework.IO.Events.MouseWheelEvent w => w.MousePosition,
-            Line.Framework.IO.Events.TouchEvent t => t.Position,
-            Line.Framework.IO.Events.PenEvent p => p.Position,
-            _ => pointerPoint,
-        };
-        hasPointer = true;
+            // 窗口/UI 坐标 → UI 空间（与 UI 的 UIInputManager 用同一套换算）
+            IWindowEvent scaled = UIEventTransform.Scale(evt, IngressScale, pointerPosition);
 
-        // 点击聚焦（与 UI 的点击聚焦对称）：按下的那一刻把焦点交给射线命中的对象，
-        // 点空则清空位置焦点。只有接了换算器的根管理器（Owner 是 Scope）才做。
-        if (evt is Line.Framework.IO.Events.MouseButtonEvent { IsDown: true } && Owner is Scope clickScope)
-        {
-            if (TryGetPointerRay(out var ray))
-                clickScope.FocusAt(ray);
-            else
-                clickScope.ClearFocusPosition();
+            pointerPoint = scaled switch
+            {
+                Line.Framework.IO.Events.MouseMotionEvent m => m.Position,
+                Line.Framework.IO.Events.MouseButtonEvent b => b.Position,
+                Line.Framework.IO.Events.MouseWheelEvent w => w.MousePosition,
+                Line.Framework.IO.Events.TouchEvent t => t.Position,
+                Line.Framework.IO.Events.PenEvent p => p.Position,
+                _ => pointerPoint,
+            };
+            hasPointer = true;
+
+            // 点击聚焦（与 UI 的点击聚焦对称）：按下的那一刻把焦点交给射线命中的对象，
+            // 点空则清空位置焦点。只有接了换算器的根管理器（Owner 是 Scope）才做。
+            if (evt is Line.Framework.IO.Events.MouseButtonEvent { IsDown: true } && Owner is Scope clickScope)
+            {
+                if (TryGetPointerRay(out var ray))
+                    clickScope.FocusAt(ray);
+                else
+                    clickScope.ClearFocusPosition();
+            }
+
+            Dispatch(scaled);
         }
-
-        Dispatch(scaled);
     }
 
     private void AddChild(ScopeInputManager child)
     {
-        lock (childGate)
+        lock (FrameworkSync.Gate)
         {
             if (!children.Contains(child))
                 children.Add(child);
@@ -219,7 +309,7 @@ public sealed class ScopeInputManager
 
     private void RemoveChild(ScopeInputManager child)
     {
-        lock (childGate)
+        lock (FrameworkSync.Gate)
             children.Remove(child);
     }
 }

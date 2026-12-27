@@ -27,94 +27,143 @@ public sealed class ScopeGrid : ScopeObject
     /// <summary>网格间距（Scope 单位）。</summary>
     public float CellSize
     {
-        get => cellSize;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return cellSize;
+        }
         set
         {
+            lock (FrameworkSync.Gate)
+            {
             float v = MathF.Max(value, 0.001f);
             if (cellSize == v)
                 return;
             cellSize = v;
             InvalidateContent();
+            }
         }
     }
 
     /// <summary>原点两侧各有多少格（总范围 = ±<c>HalfCells × CellSize</c>）。</summary>
     public int HalfCells
     {
-        get => halfCells;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return halfCells;
+        }
         set
         {
+            lock (FrameworkSync.Gate)
+            {
             int v = Math.Clamp(value, 1, 512);
             if (halfCells == v)
                 return;
             halfCells = v;
             InvalidateContent();
+            }
         }
     }
 
     /// <summary>线宽（Scope 单位，平面内的粗细）。</summary>
     public float LineWidth
     {
-        get => lineWidth;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return lineWidth;
+        }
         set
         {
+            lock (FrameworkSync.Gate)
+            {
             float v = MathF.Max(value, 0.001f);
             if (lineWidth == v)
                 return;
             lineWidth = v;
             InvalidateContent();
+            }
         }
     }
 
     /// <summary>普通网格线的颜色。</summary>
     public RgbaFloat Color
     {
-        get => color;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return color;
+        }
         set
         {
+            lock (FrameworkSync.Gate)
+            {
             if (color.Equals(value))
                 return;
             color = value;
             InvalidateContent();
+            }
         }
     }
 
     /// <summary>X 轴（z = 0 那条）的颜色。</summary>
     public RgbaFloat AxisXColor
     {
-        get => axisXColor;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return axisXColor;
+        }
         set
         {
+            lock (FrameworkSync.Gate)
+            {
             if (axisXColor.Equals(value))
                 return;
             axisXColor = value;
             InvalidateContent();
+            }
         }
     }
 
     /// <summary>Z 轴（x = 0 那条）的颜色。</summary>
     public RgbaFloat AxisZColor
     {
-        get => axisZColor;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return axisZColor;
+        }
         set
         {
+            lock (FrameworkSync.Gate)
+            {
             if (axisZColor.Equals(value))
                 return;
             axisZColor = value;
             InvalidateContent();
+            }
         }
     }
 
     /// <summary>是否把两条过原点的线画成轴色（关掉就全部用 <see cref="Color"/>）。</summary>
     public bool ShowAxes
     {
-        get => showAxes;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return showAxes;
+        }
         set
         {
+            lock (FrameworkSync.Gate)
+            {
             if (showAxes == value)
                 return;
             showAxes = value;
             InvalidateContent();
+            }
         }
     }
 

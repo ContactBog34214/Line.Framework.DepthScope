@@ -24,33 +24,47 @@ public sealed class ScopeMaterial
     /// </summary>
     public ITexture Texture
     {
-        get => texture;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return texture;
+        }
         set
         {
-            if (ReferenceEquals(texture, value))
-                return;
-            texture = value;
-            Changed?.Invoke(this);
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(texture, value))
+                    return;
+                texture = value;
+                NotifyChanged();
+            }
         }
     }
 
     /// <summary>材质色（与顶点色、对象透明度相乘）。</summary>
     public DynamicValue<RgbaFloat> Color
     {
-        get => color;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return color;
+        }
         set
         {
-            if (ReferenceEquals(color, value))
-                return;
-            if (color != null)
-                color.OnChange -= HandleChanged;
-            color = value ?? new(new RgbaFloat(1f, 1f, 1f, 1f));
-            color.OnChange += HandleChanged;
-            Changed?.Invoke(this);
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(color, value))
+                    return;
+                if (color != null)
+                    color.OnChange -= HandleChanged;
+                color = value ?? new(new RgbaFloat(1f, 1f, 1f, 1f));
+                color.OnChange += HandleChanged;
+                NotifyChanged();
+            }
         }
     }
 
-    private void HandleChanged(RgbaFloat _) => Changed?.Invoke(this);
+    private void HandleChanged(RgbaFloat _) => NotifyChanged();
 
     /// <summary>
     /// 是否不受光照（原色输出，亮度 = 顶点色 × 材质色 × 贴图）。
@@ -58,13 +72,20 @@ public sealed class ScopeMaterial
     /// </summary>
     public bool Unlit
     {
-        get => unlit;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return unlit;
+        }
         set
         {
-            if (unlit == value)
-                return;
-            unlit = value;
-            Changed?.Invoke(this);
+            lock (FrameworkSync.Gate)
+            {
+                if (unlit == value)
+                    return;
+                unlit = value;
+                NotifyChanged();
+            }
         }
     }
 
@@ -78,48 +99,69 @@ public sealed class ScopeMaterial
     /// <summary>金属度（0 = 绝缘体，1 = 金属；PBR 的 F0 在 0.04 与反照率间混合）。</summary>
     public DynamicValue<float> Metallic
     {
-        get => metallic;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return metallic;
+        }
         set
         {
-            if (ReferenceEquals(metallic, value))
-                return;
-            if (metallic != null)
-                metallic.OnChange -= HandleFloatChanged;
-            metallic = value ?? new(0f);
-            metallic.OnChange += HandleFloatChanged;
-            Changed?.Invoke(this);
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(metallic, value))
+                    return;
+                if (metallic != null)
+                    metallic.OnChange -= HandleFloatChanged;
+                metallic = value ?? new(0f);
+                metallic.OnChange += HandleFloatChanged;
+                NotifyChanged();
+            }
         }
     }
 
     /// <summary>粗糙度（0..1，默认 0.8；越小高光越锐利）。</summary>
     public DynamicValue<float> Roughness
     {
-        get => roughness;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return roughness;
+        }
         set
         {
-            if (ReferenceEquals(roughness, value))
-                return;
-            if (roughness != null)
-                roughness.OnChange -= HandleFloatChanged;
-            roughness = value ?? new(0.8f);
-            roughness.OnChange += HandleFloatChanged;
-            Changed?.Invoke(this);
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(roughness, value))
+                    return;
+                if (roughness != null)
+                    roughness.OnChange -= HandleFloatChanged;
+                roughness = value ?? new(0.8f);
+                roughness.OnChange += HandleFloatChanged;
+                NotifyChanged();
+            }
         }
     }
 
     /// <summary>法线强度（默认 1；0 = 完全忽略法线贴图）。</summary>
     public DynamicValue<float> NormalStrength
     {
-        get => normalStrength;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return normalStrength;
+        }
         set
         {
-            if (ReferenceEquals(normalStrength, value))
-                return;
-            if (normalStrength != null)
-                normalStrength.OnChange -= HandleFloatChanged;
-            normalStrength = value ?? new(1f);
-            normalStrength.OnChange += HandleFloatChanged;
-            Changed?.Invoke(this);
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(normalStrength, value))
+                    return;
+                if (normalStrength != null)
+                    normalStrength.OnChange -= HandleFloatChanged;
+                normalStrength = value ?? new(1f);
+                normalStrength.OnChange += HandleFloatChanged;
+                NotifyChanged();
+            }
         }
     }
 
@@ -132,34 +174,66 @@ public sealed class ScopeMaterial
     /// </summary>
     public ITexture NormalTexture
     {
-        get => normalTexture;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return normalTexture;
+        }
         set
         {
-            if (ReferenceEquals(normalTexture, value))
-                return;
-            normalTexture = value;
-            Changed?.Invoke(this);
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(normalTexture, value))
+                    return;
+                normalTexture = value;
+                NotifyChanged();
+            }
         }
     }
 
-    private void HandleFloatChanged(float _) => Changed?.Invoke(this);
+    private void HandleFloatChanged(float _) => NotifyChanged();
 
     /// <summary>是否走透明段（不写深度、按距离排序）。</summary>
     public bool Transparent
     {
-        get => transparent;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return transparent;
+        }
         set
         {
-            if (transparent == value)
-                return;
-            transparent = value;
-            Changed?.Invoke(this);
+            lock (FrameworkSync.Gate)
+            {
+                if (transparent == value)
+                    return;
+                transparent = value;
+                NotifyChanged();
+            }
         }
     }
 
     /// <summary>由显式材质归属（<see cref="ScopeObject.Material"/>）触发，对象自己没有订阅它。</summary>
-    internal event Action<ScopeMaterial> Changed;
+    private Action<ScopeMaterial> changed;
+
+    internal event Action<ScopeMaterial> Changed
+    {
+        add
+        {
+            lock (FrameworkSync.Gate)
+                changed += value;
+        }
+        remove
+        {
+            lock (FrameworkSync.Gate)
+                changed -= value;
+        }
+    }
 
     /// <summary>通知引用了自己的对象：材质参数变了。</summary>
-    internal void NotifyChanged() => Changed?.Invoke(this);
+    internal void NotifyChanged()
+    {
+        lock (FrameworkSync.Gate)
+            changed?.Invoke(this);
+    }
 }

@@ -60,20 +60,65 @@ public sealed class ScopeScreen : ScopeObject
     public UIRootContainer Root => root;
 
     /// <summary>最近一次 <see cref="Render"/> 用的离屏分辨率（像素）：命中 UV 乘它得到内部 UI 坐标。</summary>
-    public Vector2 LastResolution { get; private set; }
+    private Vector2 lastResolution;
+
+    public Vector2 LastResolution
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return lastResolution;
+        }
+        private set
+        {
+            lock (FrameworkSync.Gate)
+                lastResolution = value;
+        }
+    }
 
     /// <summary>指针最近一次命中本屏时的 UV（左上原点，0..1）。</summary>
-    public Vector2 PointerUV { get; private set; }
+    private Vector2 pointerUV;
+
+    public Vector2 PointerUV
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return pointerUV;
+        }
+        private set
+        {
+            lock (FrameworkSync.Gate)
+                pointerUV = value;
+        }
+    }
 
     /// <summary>指针当前是否停在本屏上（由 <see cref="ScopeScreenMouseHandler"/> 维护）。</summary>
-    public bool PointerInside { get; private set; }
+    private bool pointerInside;
+
+    public bool PointerInside
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return pointerInside;
+        }
+        private set
+        {
+            lock (FrameworkSync.Gate)
+                pointerInside = value;
+        }
+    }
 
     /// <summary>由指针处理器调用：更新指针是否在屏上及其 UV。</summary>
     public void SetPointer(bool inside, Vector2 uv)
     {
-        PointerInside = inside;
-        if (inside)
-            PointerUV = uv;
+        lock (FrameworkSync.Gate)
+        {
+            PointerInside = inside;
+            if (inside)
+                PointerUV = uv;
+        }
     }
 
     /// <summary>
@@ -91,6 +136,12 @@ public sealed class ScopeScreen : ScopeObject
     /// </para>
     /// </summary>
     public bool HitTest(Vector2 uiPoint)
+    {
+        lock (FrameworkSync.Gate)
+            return HitTestCore(uiPoint);
+    }
+
+    private bool HitTestCore(Vector2 uiPoint)
     {
         HitSnapshot snap = hitSnapshot;
         if (snap == null)
@@ -110,6 +161,12 @@ public sealed class ScopeScreen : ScopeObject
 
     /// <summary>按屏上 UV（0..1，左上原点）做屏内命中测试。</summary>
     public bool HitTestUV(Vector2 uv)
+    {
+        lock (FrameworkSync.Gate)
+            return HitTestUVCore(uv);
+    }
+
+    private bool HitTestUVCore(Vector2 uv)
     {
         Vector2 res = LastResolution;
         if (res.X <= 0f || res.Y <= 0f)
@@ -170,20 +227,31 @@ public sealed class ScopeScreen : ScopeObject
     /// <summary>屏幕的世界尺寸（= UI 子树的设计分辨率；离屏分辨率按 View 像素尺寸换算）。</summary>
     public DynamicValue<Vector2> Size
     {
-        get => size;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return size;
+        }
         set
         {
-            if (ReferenceEquals(size, value))
-                return;
-            if (size != null)
-                size.OnChange -= HandleSizeChanged;
-            size = value ?? new(new Vector2(256f, 256f));
-            size.OnChange += HandleSizeChanged;
-            InvalidateContent();
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(size, value))
+                    return;
+                if (size != null)
+                    size.OnChange -= HandleSizeChanged;
+                size = value ?? new(new Vector2(256f, 256f));
+                size.OnChange += HandleSizeChanged;
+                InvalidateContent();
+            }
         }
     }
 
-    private void HandleSizeChanged(Vector2 _) => InvalidateContent();
+    private void HandleSizeChanged(Vector2 _)
+    {
+        lock (FrameworkSync.Gate)
+            InvalidateContent();
+    }
 
     private DynamicValue<bool> doubleSided = new(true, false);
 
@@ -200,20 +268,31 @@ public sealed class ScopeScreen : ScopeObject
     /// </summary>
     public DynamicValue<bool> DoubleSided
     {
-        get => doubleSided;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return doubleSided;
+        }
         set
         {
-            if (ReferenceEquals(doubleSided, value))
-                return;
-            if (doubleSided != null)
-                doubleSided.OnChange -= HandleDoubleSidedChanged;
-            doubleSided = value ?? new(true, false);
-            doubleSided.OnChange += HandleDoubleSidedChanged;
-            InvalidateContent();
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(doubleSided, value))
+                    return;
+                if (doubleSided != null)
+                    doubleSided.OnChange -= HandleDoubleSidedChanged;
+                doubleSided = value ?? new(true, false);
+                doubleSided.OnChange += HandleDoubleSidedChanged;
+                InvalidateContent();
+            }
         }
     }
 
-    private void HandleDoubleSidedChanged(bool _) => InvalidateContent();
+    private void HandleDoubleSidedChanged(bool _)
+    {
+        lock (FrameworkSync.Gate)
+            InvalidateContent();
+    }
 
     /// <summary>内容依赖 View 的缩放 / 像素尺寸（分辨率随 View 变）。</summary>
     protected override bool DependsOnBuildContext => true;
@@ -226,6 +305,12 @@ public sealed class ScopeScreen : ScopeObject
     /// </remarks>
     public override void WhenFocusLost()
     {
+        lock (FrameworkSync.Gate)
+            WhenFocusLostCore();
+    }
+
+    private void WhenFocusLostCore()
+    {
         base.WhenFocusLost();
         // UI 树归渲染线程：标记一下，在 Render()（渲染线程）开头清空内部 UI 位置焦点
         pendingClearFocus = true;
@@ -233,6 +318,12 @@ public sealed class ScopeScreen : ScopeObject
 
     /// <summary>把 UI 子树合成并渲染到离屏纹理。必须在渲染线程上调用。</summary>
     public void Render()
+    {
+        lock (FrameworkSync.Gate)
+            RenderCore();
+    }
+
+    private void RenderCore()
     {
         // 本屏的有效上下文：Scope 绑定的优先；未绑定则用渲染本屏的 View 的 Context
         // （ScopeView 在 Compose 时通过 ScopeBuildContext 传下来）。
@@ -368,21 +459,30 @@ public sealed class ScopeScreen : ScopeObject
     /// </param>
     public void EnableInput(IInputRoot inputRoot = null)
     {
-        if (inputEnabled)
-            return;
-        inputEnabled = true;
+        lock (FrameworkSync.Gate)
+        {
+            if (inputEnabled)
+                return;
+            inputEnabled = true;
 
         // 内部 UI 控件（如 UIInput 的滚轮滚动）会用 IInputRoot.CursorPosition 判断指针在不在自己身上，
         // 而那是屏幕 UI 空间的坐标；用适配根把 CursorPosition 换成「屏内指针 × 离屏分辨率」。
         root.PropagateRootInput(inputRoot != null ? new ScopeScreenInputRoot(this, inputRoot) : null);
         Input.Manager.RegisterHandler(new ScopeScreenMouseHandler(Input, this));
         Input.Manager.RegisterHandler(new ScopeScreenTouchHandler(Input, this));
-        Input.Manager.RegisterHandler(new ScopeScreenKeyboardHandler(Input, this));
+            Input.Manager.RegisterHandler(new ScopeScreenKeyboardHandler(Input, this));
+        }
     }
 
     /// <inheritdoc/>
     /// <remarks>精确到平面 + 矩形：命中点在屏本地 z = 0 的四边形内，并给出 UV（左上原点）。</remarks>
     public override bool TryPick(in ScopeRay localRay, out ScopeHit hit)
+    {
+        lock (FrameworkSync.Gate)
+            return TryPickCore(localRay, out hit);
+    }
+
+    private bool TryPickCore(in ScopeRay localRay, out ScopeHit hit)
     {
         hit = default;
 
