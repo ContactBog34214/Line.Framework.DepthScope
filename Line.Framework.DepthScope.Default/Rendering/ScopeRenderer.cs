@@ -52,7 +52,7 @@ public sealed class ScopeRenderer : IDisposable
     };
 
     /// <summary>阴影贴图边长（2048²）。</summary>
-    private const uint ShadowMapSize = 2048;
+    private const uint ShadowMapSize = 3072;
 
     /// <summary>着色器里支持的最大光源数（与 Scope.MaxLights 一致）。</summary>
     private const int FrameMaxLights = 8;
@@ -110,7 +110,7 @@ public sealed class ScopeRenderer : IDisposable
     /// 阴影法线偏移（世界单位，默认 1.5）：采样阴影前把点沿几何法线外推一点，
     /// 消除斜面对光时的自阴影粉刺（大三角形上会出现半面变暗/斜条纹）。
     /// </summary>
-    public float ShadowNormalBias { get; set; } = 1.5f;
+    public float ShadowNormalBias { get; set; } = 2.0f;
 
     public float SsaoRadius { get; set; } = 32f;
 
@@ -2510,8 +2510,22 @@ float SampleShadow(vec3 shadowPos)
     vec2 uv = vec2(shadowPos.x * 0.5 + 0.5, 0.5 - shadowPos.y * 0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)
         return 1.0;
-    float stored = DecodeShadowDepth(texture(_shadowMap, uv).rgb);
-    return (shadowPos.z - ShadowParams.y) <= stored ? 1.0 : 0.0;
+
+    // 3x3 PCF：柔化阴影边缘，消除低分辨率阴影贴图在大面/斜坡上的阶梯锯齿
+    float cur = shadowPos.z - ShadowParams.y;
+    float texel = ShadowParams.w;
+    float sum = 0.0;
+    for (int dy = -1; dy <= 1; dy++)
+    {
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            float stored = DecodeShadowDepth(
+                texture(_shadowMap, uv + vec2(float(dx), float(dy)) * texel).rgb
+            );
+            sum += cur <= stored ? 1.0 : 0.0;
+        }
+    }
+    return sum / 9.0;
 }
 
 const float PI = 3.14159265359;
