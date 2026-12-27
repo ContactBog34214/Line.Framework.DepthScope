@@ -5,7 +5,7 @@ namespace Line.Framework.DepthScope.Graphics;
 /// </summary>
 public sealed class ScopeVertexSink : IScopeVertexWriter
 {
-    private readonly Lock _lock = new();
+    private readonly Lock _lock = FrameworkSync.Gate;
     private readonly List<ScopeVertex> list = [];
 
     /// <summary>已写入的顶点数。</summary>
