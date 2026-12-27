@@ -75,26 +75,40 @@ public sealed class ScopeView : UIContainer
     /// <summary>要呈现的 3D 空间。</summary>
     public Scope Scope
     {
-        get => scope;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return scope;
+        }
         set
         {
-            if (ReferenceEquals(scope, value))
-                return;
-            scope = value;
-            dirty = true;
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(scope, value))
+                    return;
+                scope = value;
+                dirty = true;
+            }
         }
     }
 
     /// <summary>相机；<c>null</c> 表示使用 <see cref="DepthScope.Scope.Camera"/>。</summary>
     public ScopeCamera Camera
     {
-        get => camera;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return camera;
+        }
         set
         {
-            if (ReferenceEquals(camera, value))
-                return;
-            camera = value;
-            dirty = true;
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(camera, value))
+                    return;
+                camera = value;
+                dirty = true;
+            }
         }
     }
 
@@ -108,14 +122,21 @@ public sealed class ScopeView : UIContainer
     /// </summary>
     public float RenderDistance
     {
-        get => renderDistance;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return renderDistance;
+        }
         set
         {
-            float v = MathF.Max(value, 0f);
-            if (renderDistance == v)
-                return;
-            renderDistance = v;
-            dirty = true;
+            lock (FrameworkSync.Gate)
+            {
+                float v = MathF.Max(value, 0f);
+                if (renderDistance == v)
+                    return;
+                renderDistance = v;
+                dirty = true;
+            }
         }
     }
 
@@ -128,14 +149,21 @@ public sealed class ScopeView : UIContainer
     /// </summary>
     public float RenderDistanceFade
     {
-        get => renderDistanceFade;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return renderDistanceFade;
+        }
         set
         {
-            float v = MathF.Max(value, 0f);
-            if (renderDistanceFade == v)
-                return;
-            renderDistanceFade = v;
-            dirty = true;
+            lock (FrameworkSync.Gate)
+            {
+                float v = MathF.Max(value, 0f);
+                if (renderDistanceFade == v)
+                    return;
+                renderDistanceFade = v;
+                dirty = true;
+            }
         }
     }
 
@@ -146,14 +174,21 @@ public sealed class ScopeView : UIContainer
     /// </summary>
     public float ResolutionScale
     {
-        get => resolutionScale;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return resolutionScale;
+        }
         set
         {
-            float v = Math.Clamp(value, 0.05f, 8f);
-            if (resolutionScale == v)
-                return;
-            resolutionScale = v;
-            dirty = true;
+            lock (FrameworkSync.Gate)
+            {
+                float v = Math.Clamp(value, 0.05f, 8f);
+                if (resolutionScale == v)
+                    return;
+                resolutionScale = v;
+                dirty = true;
+            }
         }
     }
 
@@ -162,13 +197,20 @@ public sealed class ScopeView : UIContainer
     /// </summary>
     public bool RGSS
     {
-        get => rgss;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return rgss;
+        }
         set
         {
-            if (rgss == value)
-                return;
-            rgss = value;
-            dirty = true;
+            lock (FrameworkSync.Gate)
+            {
+                if (rgss == value)
+                    return;
+                rgss = value;
+                dirty = true;
+            }
         }
     }
 
@@ -177,7 +219,21 @@ public sealed class ScopeView : UIContainer
     /// <see cref="Coord2.Offset"/> 是 UI 空间坐标（左上原点、像素）。为 <c>null</c>（默认）时不接管，
     /// 虚拟光标仍由鼠标增量累加。每帧 Compose 读取一次并写回输入层（锁定模式下只改虚拟位置、不挪系统光标）。
     /// </summary>
-    public DynamicValue<Coord2> CursorPosition { get; set; }
+    private DynamicValue<Coord2> _cursorPosition;
+
+    public DynamicValue<Coord2> CursorPosition
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return _cursorPosition;
+        }
+        set
+        {
+            lock (FrameworkSync.Gate)
+                _cursorPosition = value;
+        }
+    }
 
     /// <summary>
     /// 异步渲染（默认开启）：上一帧的提交还没完成时不再阻塞等待，
@@ -186,26 +242,55 @@ public sealed class ScopeView : UIContainer
     /// </summary>
     public bool AsyncRender
     {
-        get => asyncRender;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return asyncRender;
+        }
         set
         {
-            if (asyncRender == value)
-                return;
-            asyncRender = value;
-            renderer.Async = value;
-            dirty = true;
+            lock (FrameworkSync.Gate)
+            {
+                if (asyncRender == value)
+                    return;
+                asyncRender = value;
+                renderer.Async = value;
+                dirty = true;
+            }
         }
     }
 
     /// <summary>连续重渲：每帧都重新渲染（默认 false = 只在内容/相机/尺寸变化时重渲）。</summary>
     public bool Continuous
     {
-        get => continuous;
-        set => continuous = value;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return continuous;
+        }
+        set
+        {
+            lock (FrameworkSync.Gate)
+                continuous = value;
+        }
     }
 
     /// <summary>上一帧 Compose 是否真的触发了重渲（诊断用）。</summary>
-    public bool LastFrameRendered { get; private set; }
+    private bool lastFrameRendered;
+
+    public bool LastFrameRendered
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return lastFrameRendered;
+        }
+        private set
+        {
+            lock (FrameworkSync.Gate)
+                lastFrameRendered = value;
+        }
+    }
 
     /// <summary>上一帧提交的顶点数（诊断用）。</summary>
     public int LastVertexCount => renderer.LastVertexCount;
@@ -235,6 +320,20 @@ public sealed class ScopeView : UIContainer
         int frame,
         float inheritedScale = 1f,
         UIClipRegion inheritedClip = default
+    )
+    {
+        lock (FrameworkSync.Gate)
+            return ComposeCore(arena, transform, size, opacity, frame, inheritedScale, inheritedClip);
+    }
+
+    private (int start, int count) ComposeCore(
+        IArenaWriter arena,
+        in Matrix3x2 transform,
+        Vector2 size,
+        float opacity,
+        int frame,
+        float inheritedScale,
+        UIClipRegion inheritedClip
     )
     {
         ArgumentNullException.ThrowIfNull(arena);
@@ -420,6 +519,12 @@ public sealed class ScopeView : UIContainer
     /// </summary>
     public bool TryGetRay(Vector2 uiPoint, out ScopeRay ray)
     {
+        lock (FrameworkSync.Gate)
+            return TryGetRayCore(uiPoint, out ray);
+    }
+
+    private bool TryGetRayCore(Vector2 uiPoint, out ScopeRay ray)
+    {
         ray = default;
         if (scope == null)
             return false;
@@ -460,16 +565,22 @@ public sealed class ScopeView : UIContainer
         Func<Vector2?> pointerPosition = null
     )
     {
-        if (scope == null)
-            throw new InvalidOperationException("ScopeView has no Scope; cannot connect input.");
-        inputSource = source;
-        scope.Input.ConnectTo(source, TryGetRay, ingressScale, pointerPosition);
+        lock (FrameworkSync.Gate)
+        {
+            if (scope == null)
+                throw new InvalidOperationException("ScopeView has no Scope; cannot connect input.");
+            inputSource = source;
+            scope.Input.ConnectTo(source, TryGetRay, ingressScale, pointerPosition);
+        }
     }
 
     /// <inheritdoc/>
     public override void Dispose()
     {
-        renderer.Dispose();
-        base.Dispose();
+        lock (FrameworkSync.Gate)
+        {
+            renderer.Dispose();
+            base.Dispose();
+        }
     }
 }

@@ -89,7 +89,16 @@ public sealed class ScopeGeometryComposer
     /// 本次合并遍历收集到的光源（最多 <see cref="Scope.MaxLights"/> 盏，世界变换已应用、点光位置已是相机相对）。
     /// <para>光源是树里的 <see cref="ScopeLight"/> 节点：和顶点一样吃布局管线的世界变换。</para>
     /// </summary>
-    public IReadOnlyList<ScopeResolvedLight> Lights => lights;
+    public IReadOnlyList<ScopeResolvedLight> Lights
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return lights.ToArray();
+        }
+    }
+
+    internal List<ScopeResolvedLight> LightsRaw => lights;
 
     /// <summary>本帧是否启用阴影贴图（有方向光开了 CastShadows 且有几何）。</summary>
     public bool HasShadowMap { get; private set; }
@@ -131,10 +140,28 @@ public sealed class ScopeGeometryComposer
     public ScopeVertexSink Arena => arena;
 
     /// <summary>不透明批次（按材质 / 贴图与出现顺序）。</summary>
-    public IReadOnlyList<ScopeBatch> OpaqueBatches => opaqueBatches;
+    public IReadOnlyList<ScopeBatch> OpaqueBatches
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return opaqueBatches.ToArray();
+        }
+    }
+
+    internal List<ScopeBatch> OpaqueBatchesRaw => opaqueBatches;
 
     /// <summary>透明批次（按到相机距离从远到近）。</summary>
-    public IReadOnlyList<ScopeBatch> TransparentBatches => transparentBatches;
+    public IReadOnlyList<ScopeBatch> TransparentBatches
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return transparentBatches.ToArray();
+        }
+    }
+
+    internal List<ScopeBatch> TransparentBatchesRaw => transparentBatches;
 
     /// <summary>
     /// 顶点管线入口：布局 → 遍历 → 变换 → 裁剪 → 分批 / 排序。
@@ -156,6 +183,18 @@ public sealed class ScopeGeometryComposer
         ScopeBuildContext context,
         double renderDistance = 0d,
         double renderDistanceFade = 0d
+    )
+    {
+        lock (FrameworkSync.Gate)
+            ComposeCore(scope, camera, context, renderDistance, renderDistanceFade);
+    }
+
+    private void ComposeCore(
+        Scope scope,
+        ScopeCamera camera,
+        ScopeBuildContext context,
+        double renderDistance,
+        double renderDistanceFade
     )
     {
         this.renderDistance = renderDistance;
@@ -361,7 +400,7 @@ public sealed class ScopeGeometryComposer
 
         if (obj is ScopeContainer childrenOwner)
         {
-            var children = childrenOwner.Children;
+            var children = childrenOwner.ChildrenRaw;
             for (int i = 0; i < children.Count; i++)
                 Walk(children[i], material, opacity, cameraPos, clip, backFaces, context);
         }

@@ -15,7 +15,7 @@ namespace Line.Framework.DepthScope.Scene;
 /// （<see cref="ScopeBuildContext.ViewContext"/>）。
 /// </para>
 /// <para>
-/// <b>线程</b>：不做加锁，与 UI 上下文一样属于渲染线程的数据。
+/// <b>线程</b>：所有读写由框架共享门保护，可跨线程安全调用。
 /// </para>
 /// </summary>
 public sealed class ScopeContext
@@ -36,8 +36,11 @@ public sealed class ScopeContext
     /// <exception cref="InvalidOperationException">整条链上都没设过 <typeparamref name="T"/>。</exception>
     public T Get<T>()
     {
-        if (TryGet<T>(out var value))
-            return value;
+        lock (FrameworkSync.Gate)
+        {
+            if (TryGet<T>(out var value))
+                return value;
+        }
 
         throw new InvalidOperationException(
             $"ScopeContext: no value for {typeof(T).Name} found on '{Owner.Name ?? "(object)"}' "
@@ -49,19 +52,22 @@ public sealed class ScopeContext
     /// <returns>是否找到（找到时 <paramref name="value"/> 非默认）。</returns>
     public bool TryGet<T>(out T value)
     {
-        var key = typeof(T);
-
-        for (var c = Owner; c != null; c = c.Parent)
+        lock (FrameworkSync.Gate)
         {
-            if (c.Context.values.TryGetValue(key, out var found))
-            {
-                value = (T)found;
-                return true;
-            }
-        }
+            var key = typeof(T);
 
-        value = default;
-        return false;
+            for (var c = Owner; c != null; c = c.Parent)
+            {
+                if (c.Context.values.TryGetValue(key, out var found))
+                {
+                    value = (T)found;
+                    return true;
+                }
+            }
+
+            value = default;
+            return false;
+        }
     }
 
     /// <summary>
@@ -71,7 +77,8 @@ public sealed class ScopeContext
     public void Set<T>(T value)
     {
         ArgumentNullException.ThrowIfNull(value);
-        values[typeof(T)] = value;
+        lock (FrameworkSync.Gate)
+            values[typeof(T)] = value;
     }
 
     /// <summary>
@@ -79,5 +86,9 @@ public sealed class ScopeContext
     /// <para>只删本容器自己的那项，不动父容器；之后查找会继续往上问。</para>
     /// </summary>
     /// <returns>本容器上是否确实删掉了一项。</returns>
-    public bool Remove<T>() => values.Remove(typeof(T));
+    public bool Remove<T>()
+    {
+        lock (FrameworkSync.Gate)
+            return values.Remove(typeof(T));
+    }
 }

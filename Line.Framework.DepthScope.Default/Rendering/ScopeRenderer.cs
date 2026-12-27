@@ -244,7 +244,14 @@ public sealed class ScopeRenderer : IDisposable
     public long MemoryBudgetBytes { get; set; } = 384L << 20;
 
     /// <summary>当前实际使用的槽位数（诊断用）。</summary>
-    public int SlotCount => slots.Length;
+    public int SlotCount
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return slots.Length;
+        }
+    }
     private readonly bool immediateMode;
 
     private readonly ScopeGeometryComposer composer = new();
@@ -330,7 +337,21 @@ public sealed class ScopeRenderer : IDisposable
     /// 这一次 <see cref="Submit"/> 直接放弃、继续呈现上一张已完成的纹理，下一帧再试。
     /// 关闭时改为同步等待该槽位完成后再渲染。
     /// </summary>
-    public bool Async { get; set; } = true;
+    private bool _async = true;
+
+    public bool Async
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return _async;
+        }
+        set
+        {
+            lock (FrameworkSync.Gate)
+                _async = value;
+        }
+    }
 
     /// <param name="device">渲染线程所属设备。</param>
     /// <param name="quadLayout">UI 主渲染器采样纹理用的资源布局（合成 quad 用）。</param>
@@ -601,12 +622,28 @@ public sealed class ScopeRenderer : IDisposable
     #region 对外呈现状态
 
     /// <summary>当前可直接采样的直通 alpha 纹理资源集；还没有可用结果时为 null。</summary>
-    public IResourceSet PresentedTextureSet =>
-        presentedIndex >= 0 && slots.Length > 0 ? slots[presentedIndex].StraightSampleSet : null;
+    public IResourceSet PresentedTextureSet
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return presentedIndex >= 0 && slots.Length > 0
+                    ? slots[presentedIndex].StraightSampleSet
+                    : null;
+        }
+    }
 
     /// <summary>呈现纹理里实际有效的 UV 区域（量化后目标尺寸可能大于内容区域）。</summary>
-    public Vector2 PresentedUvMax =>
-        presentedIndex >= 0 && slots.Length > 0 ? slots[presentedIndex].UvMax : Vector2.One;
+    public Vector2 PresentedUvMax
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return presentedIndex >= 0 && slots.Length > 0
+                    ? slots[presentedIndex].UvMax
+                    : Vector2.One;
+        }
+    }
 
     /// <summary>
     /// 把上一帧已提交的结果提升为呈现目标。每次 Compose 都要调用：
@@ -614,16 +651,19 @@ public sealed class ScopeRenderer : IDisposable
     /// </summary>
     public void PromotePresentation()
     {
-        if (immediateMode || slots.Length <= 1 || pendingIndex < 0)
-            return;
-        if (pendingIndex == presentedIndex)
-            return;
+        lock (FrameworkSync.Gate)
+        {
+            if (immediateMode || slots.Length <= 1 || pendingIndex < 0)
+                return;
+            if (pendingIndex == presentedIndex)
+                return;
 
-        var fence = slots[pendingIndex].Fence;
-        if (fence != null && !fence.IsSignaled)
-            return;
+            var fence = slots[pendingIndex].Fence;
+            if (fence != null && !fence.IsSignaled)
+                return;
 
-        presentedIndex = pendingIndex;
+            presentedIndex = pendingIndex;
+        }
     }
 
     #endregion
@@ -654,6 +694,32 @@ public sealed class ScopeRenderer : IDisposable
         UIContext viewContext = null,
         float renderDistance = 0f,
         float renderDistanceFade = 0f
+    )
+    {
+        lock (FrameworkSync.Gate)
+            return SubmitCore(
+                scope,
+                camera,
+                pixelSize,
+                resolution,
+                rgss,
+                viewScale,
+                viewContext,
+                renderDistance,
+                renderDistanceFade
+            );
+    }
+
+    private bool SubmitCore(
+        Scope scope,
+        ScopeCamera camera,
+        Vector2 pixelSize,
+        float resolution,
+        bool rgss,
+        float viewScale,
+        UIContext viewContext,
+        float renderDistance,
+        float renderDistanceFade
     )
     {
         ArgumentNullException.ThrowIfNull(scope);
@@ -766,7 +832,7 @@ public sealed class ScopeRenderer : IDisposable
         if (hasGeometry)
         {
             EnsureVertexBuffer(slot, (uint)(arena.Count * ScopeVertex.SizeInBytes));
-            slot.VertexBuffer.Update(0, MemoryMarshal.AsBytes(arena.Span));
+            slot.VertexBuffer.Update(0, MemoryMarshal.AsBytes(arena.SpanRaw));
         }
 
         if (composer.HasShadowMap && hasGeometry)
@@ -802,7 +868,7 @@ public sealed class ScopeRenderer : IDisposable
             commandList.ClearColorTarget(1, new RgbaFloat(0.5f, 0.5f, 1f, 0f));
             commandList.ClearColorTarget(2, new RgbaFloat(1f, 1f, 1f, 0f));
             commandList.ClearDepthTarget(1f);
-            DrawBatches(slot, gbufferPipeline, composer.OpaqueBatches, renderSize, gbuffer: true);
+            DrawBatches(slot, gbufferPipeline, composer.OpaqueBatchesRaw, renderSize, gbuffer: true);
 
             // 1.1) 延迟光照 pass：全屏读 G-Buffer + 光源/阴影 → 写最终颜色
             commandList.SetRenderTarget(litTarget);
@@ -816,7 +882,7 @@ public sealed class ScopeRenderer : IDisposable
 
             // 1.2) 透明 forward pass：混合进 litTarget（着色器里手动对比 G-Buffer 线性深度做遮挡）
             commandList.SetRenderTarget(litTarget);
-            DrawBatches(slot, transparentPipeline, composer.TransparentBatches, renderSize);
+            DrawBatches(slot, transparentPipeline, composer.TransparentBatchesRaw, renderSize);
 
             // 1.5) Bloom：提取高亮（1/4 分辨率）→ 横向模糊 → 纵向模糊，结果在 bloomTargetA
             if (bloomOn)
@@ -2016,7 +2082,7 @@ public sealed class ScopeRenderer : IDisposable
         vpFloats.CopyTo(data[..16]);
 
         float ambient = Math.Clamp(scope.AmbientLight, 0f, 1f);
-        IReadOnlyList<ScopeResolvedLight> lights = composer.Lights;
+        IReadOnlyList<ScopeResolvedLight> lights = composer.LightsRaw;
         int count = Math.Min(lights.Count, FrameMaxLights);
 
         if (count == 0)
@@ -2697,7 +2763,7 @@ public sealed class ScopeRenderer : IDisposable
         commandList.SetGraphicsResourceSet(0, shadowFrameSet);
         commandList.SetVertexBuffer(0, slot.VertexBuffer);
 
-        var batches = composer.OpaqueBatches;
+        var batches = composer.OpaqueBatchesRaw;
         for (int i = 0; i < batches.Count; i++)
         {
             var b = batches[i];
@@ -2707,7 +2773,7 @@ public sealed class ScopeRenderer : IDisposable
             commandList.Draw((uint)count, 1, (uint)b.Start, 0);
         }
         // 视距淡出带里的不透明材质也在透明列表里：它们同样要投影
-        var transparentBatches = composer.TransparentBatches;
+        var transparentBatches = composer.TransparentBatchesRaw;
         for (int i = 0; i < transparentBatches.Count; i++)
         {
             var b = transparentBatches[i];
@@ -2837,6 +2903,12 @@ public sealed class ScopeRenderer : IDisposable
 
     /// <inheritdoc/>
     public void Dispose()
+    {
+        lock (FrameworkSync.Gate)
+            DisposeCore();
+    }
+
+    private void DisposeCore()
     {
         foreach (var set in textureSets.Values)
             Release(set);

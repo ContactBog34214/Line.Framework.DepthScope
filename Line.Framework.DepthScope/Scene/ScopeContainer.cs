@@ -36,54 +36,75 @@ public class ScopeContainer : ScopeObject
     /// </summary>
     public IReadOnlyList<ScopeObject> Children
     {
-        get => children;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return children.ToArray();
+        }
         init
         {
-            if (value == null)
-                return;
-            foreach (var child in value)
-                AddChild(child);
+            lock (FrameworkSync.Gate)
+            {
+                if (value == null)
+                    return;
+                foreach (var child in value)
+                    AddChild(child);
+            }
         }
     }
+
+    /// <summary>内部遍历用（调用方需持有框架共享门）。</summary>
+    internal List<ScopeObject> ChildrenRaw => children;
 
     /// <summary>追加子对象（已挂在别的容器下时会先摘下）。</summary>
     public void AddChild(ScopeObject child)
     {
         ArgumentNullException.ThrowIfNull(child);
-        if (ReferenceEquals(child.Parent, this))
-            return;
-        child.Parent?.RemoveChild(child);
-        child.Parent = this;
-        children.Add(child);
-        child.ReparentInput();
-        NotifyChanged();
+        lock (FrameworkSync.Gate)
+        {
+            if (ReferenceEquals(child.Parent, this))
+                return;
+            child.Parent?.RemoveChild(child);
+            child.Parent = this;
+            children.Add(child);
+            child.ReparentInput();
+            NotifyChanged();
+        }
     }
 
     /// <summary>移除子对象。</summary>
     public bool RemoveChild(ScopeObject child)
     {
-        if (child == null || !children.Remove(child))
+        if (child == null)
             return false;
-        if (ReferenceEquals(child.Parent, this))
-            child.Parent = null;
-        child.ReparentInput();
-        NotifyChanged();
-        return true;
+        lock (FrameworkSync.Gate)
+        {
+            if (!children.Remove(child))
+                return false;
+            if (ReferenceEquals(child.Parent, this))
+                child.Parent = null;
+            child.ReparentInput();
+            NotifyChanged();
+            return true;
+        }
     }
 
     /// <summary>清空子对象。</summary>
     public void ClearChildren()
     {
-        if (children.Count == 0)
-            return;
-        foreach (var child in children)
+        lock (FrameworkSync.Gate)
         {
-            if (ReferenceEquals(child.Parent, this))
-                child.Parent = null;
-            child.ReparentInput();
+            if (children.Count == 0)
+                return;
+            foreach (var child in children)
+            {
+                if (ReferenceEquals(child.Parent, this))
+                    child.Parent = null;
+                child.ReparentInput();
+            }
+            children.Clear();
+            NotifyChanged();
         }
-        children.Clear();
-        NotifyChanged();
     }
 
     /// <inheritdoc/>
@@ -105,6 +126,17 @@ public class ScopeContainer : ScopeObject
     /// </para>
     /// </summary>
     public ScopeObject GetObjectAt(
+        Vector3d origin,
+        Vector3d direction,
+        double distance,
+        out ScopeHit hit
+    )
+    {
+        lock (FrameworkSync.Gate)
+            return GetObjectAtCore(origin, direction, distance, out hit);
+    }
+
+    private ScopeObject GetObjectAtCore(
         Vector3d origin,
         Vector3d direction,
         double distance,
@@ -151,10 +183,13 @@ public class ScopeContainer : ScopeObject
     /// <inheritdoc/>
     internal override void UpdateLayout(in Matrix4x4d parentWorld)
     {
-        base.UpdateLayout(parentWorld);
-        var children = this.children;
-        for (int i = 0; i < children.Count; i++)
-            children[i].UpdateLayout(WorldMatrix);
+        lock (FrameworkSync.Gate)
+        {
+            base.UpdateLayout(parentWorld);
+            var children = this.children;
+            for (int i = 0; i < children.Count; i++)
+                children[i].UpdateLayout(WorldMatrix);
+        }
     }
 
     #endregion
@@ -175,16 +210,23 @@ public class ScopeContainer : ScopeObject
     /// </summary>
     public DynamicValue<bool> ClipChildren
     {
-        get => clipChildren;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return clipChildren;
+        }
         set
         {
-            if (ReferenceEquals(clipChildren, value))
-                return;
-            if (clipChildren != null)
-                clipChildren.OnChange -= HandleChanged;
-            clipChildren = value ?? new(false, false);
-            clipChildren.OnChange += HandleChanged;
-            NotifyChanged();
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(clipChildren, value))
+                    return;
+                if (clipChildren != null)
+                    clipChildren.OnChange -= HandleChanged;
+                clipChildren = value ?? new(false, false);
+                clipChildren.OnChange += HandleChanged;
+                NotifyChanged();
+            }
         }
     }
 
@@ -194,16 +236,23 @@ public class ScopeContainer : ScopeObject
     /// </summary>
     public DynamicValue<Vector3d> ClipSize
     {
-        get => clipSize;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return clipSize;
+        }
         set
         {
-            if (ReferenceEquals(clipSize, value))
-                return;
-            if (clipSize != null)
-                clipSize.OnChange -= HandleChanged;
-            clipSize = value ?? new(Vector3d.Zero);
-            clipSize.OnChange += HandleChanged;
-            NotifyChanged();
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(clipSize, value))
+                    return;
+                if (clipSize != null)
+                    clipSize.OnChange -= HandleChanged;
+                clipSize = value ?? new(Vector3d.Zero);
+                clipSize.OnChange += HandleChanged;
+                NotifyChanged();
+            }
         }
     }
 
@@ -223,28 +272,42 @@ public class ScopeContainer : ScopeObject
     /// </summary>
     public DynamicValue<bool> ClipBackFaces
     {
-        get => clipBackFaces;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return clipBackFaces;
+        }
         set
         {
-            if (ReferenceEquals(clipBackFaces, value))
-                return;
-            if (clipBackFaces != null)
-                clipBackFaces.OnChange -= HandleChanged;
-            clipBackFaces = value ?? new(false, false);
-            clipBackFaces.OnChange += HandleChanged;
-            NotifyChanged();
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(clipBackFaces, value))
+                    return;
+                if (clipBackFaces != null)
+                    clipBackFaces.OnChange -= HandleChanged;
+                clipBackFaces = value ?? new(false, false);
+                clipBackFaces.OnChange += HandleChanged;
+                NotifyChanged();
+            }
         }
     }
 
-    private void HandleChanged<T>(T _) => NotifyChanged();
+    private void HandleChanged<T>(T _)
+    {
+        lock (FrameworkSync.Gate)
+            NotifyChanged();
+    }
 
     /// <summary>本地空间的裁剪盒（<see cref="ClipSize"/> 换算成凸体裁剪区）。</summary>
     public ScopeClipVolume LocalClipVolume
     {
         get
         {
-            Vector3d size = clipSize.Value;
-            return ScopeClipVolume.FromBox(Vector3d.Zero, new Vector3d(size.X * 0.5d, size.Y * 0.5d, size.Z * 0.5d));
+            lock (FrameworkSync.Gate)
+            {
+                Vector3d size = clipSize.Value;
+                return ScopeClipVolume.FromBox(Vector3d.Zero, new Vector3d(size.X * 0.5d, size.Y * 0.5d, size.Z * 0.5d));
+            }
         }
     }
 

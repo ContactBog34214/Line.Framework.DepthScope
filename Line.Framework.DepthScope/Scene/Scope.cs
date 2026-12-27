@@ -17,7 +17,14 @@ public sealed class Scope : ScopeContainer
     private long version;
 
     /// <summary>内容/参数版本号：任何对象改动都会让它 +1，供 ScopeView 判断是否重渲。</summary>
-    public long Version => version;
+    public long Version
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return version;
+        }
+    }
 
     /// <summary>默认相机（ScopeView 未指定相机时使用）。</summary>
     public ScopeCamera Camera { get; } = new();
@@ -28,16 +35,23 @@ public sealed class Scope : ScopeContainer
     /// </summary>
     public DynamicValue<Vector3> LightDirection
     {
-        get => lightDirection;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return lightDirection;
+        }
         set
         {
-            if (ReferenceEquals(lightDirection, value))
-                return;
-            if (lightDirection != null)
-                lightDirection.OnChange -= HandleChanged;
-            lightDirection = value ?? new(new Vector3(0.3f, -0.7f, -0.5f));
-            lightDirection.OnChange += HandleChanged;
-            version++;
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(lightDirection, value))
+                    return;
+                if (lightDirection != null)
+                    lightDirection.OnChange -= HandleChanged;
+                lightDirection = value ?? new(new Vector3(0.3f, -0.7f, -0.5f));
+                lightDirection.OnChange += HandleChanged;
+                version++;
+            }
         }
     }
 
@@ -46,16 +60,23 @@ public sealed class Scope : ScopeContainer
     /// <summary>环境光强度（0..1，读取时夹取）：法线背向光源时保留的最小亮度。</summary>
     public DynamicValue<float> AmbientLight
     {
-        get => ambient;
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return ambient;
+        }
         set
         {
-            if (ReferenceEquals(ambient, value))
-                return;
-            if (ambient != null)
-                ambient.OnChange -= HandleChanged;
-            ambient = value ?? new(0.35f);
-            ambient.OnChange += HandleChanged;
-            version++;
+            lock (FrameworkSync.Gate)
+            {
+                if (ReferenceEquals(ambient, value))
+                    return;
+                if (ambient != null)
+                    ambient.OnChange -= HandleChanged;
+                ambient = value ?? new(0.35f);
+                ambient.OnChange += HandleChanged;
+                version++;
+            }
         }
     }
 
@@ -67,13 +88,25 @@ public sealed class Scope : ScopeContainer
     // 光源就是树里的 ScopeLight 节点（AddChild 进容器 / Scope），
     // 合并阶段遍历对象树时顺手收集 —— 这里不再维护单独的光源列表。
 
-    private void HandleChanged<T>(T _) => version++;
+    private void HandleChanged<T>(T _)
+    {
+        lock (FrameworkSync.Gate)
+            version++;
+    }
 
     /// <inheritdoc/>
-    public override void NotifyChanged() => version++;
+    public override void NotifyChanged()
+    {
+        lock (FrameworkSync.Gate)
+            version++;
+    }
 
     /// <summary>手动让版本号 +1（例如外部驱动的数据变了）。</summary>
-    public void Invalidate() => version++;
+    public void Invalidate()
+    {
+        lock (FrameworkSync.Gate)
+            version++;
+    }
 
     /// <summary>
     /// 显式绑定到本 Scope 的 UI 上下文；为 <c>null</c> 表示未绑定。
@@ -84,7 +117,21 @@ public sealed class Scope : ScopeContainer
     /// 所以不绑定时上下文是跟着「那一帧渲染的 View」走的。
     /// </para>
     /// </summary>
-    public UIContext BoundContext { get; private set; }
+    private UIContext boundContext;
+
+    public UIContext BoundContext
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return boundContext;
+        }
+        private set
+        {
+            lock (FrameworkSync.Gate)
+                boundContext = value;
+        }
+    }
 
     /// <summary>
     /// 绑定一个 UI 上下文（通常是 UI 根容器的 <c>Context</c>）：
@@ -96,10 +143,13 @@ public sealed class Scope : ScopeContainer
     /// </summary>
     public void BindContext(UIContext context)
     {
-        if (ReferenceEquals(BoundContext, context))
-            return;
-        BoundContext = context;
-        Invalidate();
+        lock (FrameworkSync.Gate)
+        {
+            if (ReferenceEquals(BoundContext, context))
+                return;
+            BoundContext = context;
+            Invalidate();
+        }
     }
 
     /// <summary>解除显式绑定：恢复为使用渲染 View 的 Context。</summary>
@@ -113,59 +163,84 @@ public sealed class Scope : ScopeContainer
     private readonly List<ScopeObject> previousFocus = [];
 
     /// <summary>当前焦点对象（常焦点 ∪ 位置焦点，无重复）。</summary>
-    public IReadOnlyList<ScopeObject> Focus => focusUnion;
+    public IReadOnlyList<ScopeObject> Focus
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return focusUnion.ToArray();
+        }
+    }
 
     /// <summary>把「位置焦点」交给射线命中的对象；没命中则清空位置焦点（常焦点不受影响）。</summary>
     public void FocusAt(ScopeRay worldRay)
     {
-        positionFocus.Clear();
-        if (TryPick(worldRay, out var hit))
-            positionFocus[hit.Target] = hit;
-        ApplyFocusDiff();
+        lock (FrameworkSync.Gate)
+        {
+            positionFocus.Clear();
+            if (TryPick(worldRay, out var hit))
+                positionFocus[hit.Target] = hit;
+            ApplyFocusDiff();
+        }
     }
 
     /// <summary>把「位置焦点」直接交给指定对象（<c>null</c> 清空位置焦点）。</summary>
     public void SetFocusPosition(ScopeObject target, ScopeHit hit = default)
     {
-        positionFocus.Clear();
-        if (target != null)
-            positionFocus[target] = hit;
-        ApplyFocusDiff();
+        lock (FrameworkSync.Gate)
+        {
+            positionFocus.Clear();
+            if (target != null)
+                positionFocus[target] = hit;
+            ApplyFocusDiff();
+        }
     }
 
     /// <summary>清空位置焦点（常焦点不变）。</summary>
     public void ClearFocusPosition()
     {
-        if (positionFocus.Count == 0)
-            return;
-        positionFocus.Clear();
-        ApplyFocusDiff();
+        lock (FrameworkSync.Gate)
+        {
+            if (positionFocus.Count == 0)
+                return;
+            positionFocus.Clear();
+            ApplyFocusDiff();
+        }
     }
 
     /// <summary>整体替换常焦点名单。</summary>
     public void SetPersistentFocus(IEnumerable<ScopeObject> targets)
     {
-        persistentFocus.Clear();
-        if (targets != null)
-            foreach (var t in targets)
-                if (t != null)
-                    persistentFocus.Add(t);
-        ApplyFocusDiff();
+        lock (FrameworkSync.Gate)
+        {
+            persistentFocus.Clear();
+            if (targets != null)
+                foreach (var t in targets)
+                    if (t != null)
+                        persistentFocus.Add(t);
+            ApplyFocusDiff();
+        }
     }
 
     /// <summary>追加常焦点。</summary>
     public void AddPersistentFocus(ScopeObject target)
     {
         ArgumentNullException.ThrowIfNull(target);
-        if (persistentFocus.Add(target))
-            ApplyFocusDiff();
+        lock (FrameworkSync.Gate)
+        {
+            if (persistentFocus.Add(target))
+                ApplyFocusDiff();
+        }
     }
 
     /// <summary>移除常焦点。</summary>
     public void RemovePersistentFocus(ScopeObject target)
     {
-        if (target != null && persistentFocus.Remove(target))
-            ApplyFocusDiff();
+        lock (FrameworkSync.Gate)
+        {
+            if (target != null && persistentFocus.Remove(target))
+                ApplyFocusDiff();
+        }
     }
 
     /// <summary>
@@ -174,6 +249,12 @@ public sealed class Scope : ScopeContainer
     /// <see cref="ScopeObject.WhenFocus(ScopeHit)"/>（位置焦点，带命中）/ <see cref="ScopeObject.WhenFocus()"/>（常焦点）。
     /// </summary>
     private void ApplyFocusDiff()
+    {
+        lock (FrameworkSync.Gate)
+            ApplyFocusDiffCore();
+    }
+
+    private void ApplyFocusDiffCore()
     {
         focusUnion.Clear();
         foreach (var w in persistentFocus)
@@ -205,7 +286,11 @@ public sealed class Scope : ScopeContainer
     /// 布局管线：从根开始刷新整棵对象树的 <see cref="ScopeObject.WorldMatrix"/>。
     /// 顶点管线（渲染）与拾取都先走这一步，再读缓存的世界矩阵。
     /// </summary>
-    public void Layout() => UpdateLayout(Matrix4x4d.Identity);
+    public void Layout()
+    {
+        lock (FrameworkSync.Gate)
+            UpdateLayout(Matrix4x4d.Identity);
+    }
 
     private readonly List<Func<ScopeRay, ScopeHit, bool>> hitTestFilters = [];
 
@@ -225,13 +310,19 @@ public sealed class Scope : ScopeContainer
     {
         add
         {
-            if (value != null)
-                hitTestFilters.Add(value);
+            lock (FrameworkSync.Gate)
+            {
+                if (value != null)
+                    hitTestFilters.Add(value);
+            }
         }
         remove
         {
-            if (value != null)
-                hitTestFilters.Remove(value);
+            lock (FrameworkSync.Gate)
+            {
+                if (value != null)
+                    hitTestFilters.Remove(value);
+            }
         }
     }
 
@@ -262,8 +353,11 @@ public sealed class Scope : ScopeContainer
     /// 与 <see cref="HitTestFilter"/> 的追加条件。
     /// </para>
     /// </summary>
-    public bool TryPick(ScopeRay worldRay, out ScopeHit hit) =>
-        PickFrom(this, worldRay, double.MaxValue, out hit) != null;
+    public bool TryPick(ScopeRay worldRay, out ScopeHit hit)
+    {
+        lock (FrameworkSync.Gate)
+            return PickFrom(this, worldRay, double.MaxValue, out hit) != null;
+    }
 
     /// <summary>
     /// 受限射线拾取：只从 <paramref name="start"/> 的子树里找（对应 UI 的
@@ -275,6 +369,17 @@ public sealed class Scope : ScopeContainer
     /// </para>
     /// </summary>
     public ScopeObject PickFrom(
+        ScopeObject start,
+        ScopeRay worldRay,
+        double maxDistance,
+        out ScopeHit hit
+    )
+    {
+        lock (FrameworkSync.Gate)
+            return PickFromCore(start, worldRay, maxDistance, out hit);
+    }
+
+    private ScopeObject PickFromCore(
         ScopeObject start,
         ScopeRay worldRay,
         double maxDistance,
@@ -317,6 +422,20 @@ public sealed class Scope : ScopeContainer
     }
 
     internal static void PickWalk(
+        ScopeObject obj,
+        ScopeRay worldRay,
+        ScopeClipVolume inheritedClip,
+        List<Func<ScopeRay, ScopeHit, bool>> filters,
+        ref bool found,
+        ref double best,
+        ref ScopeHit hit
+    )
+    {
+        lock (FrameworkSync.Gate)
+            PickWalkCore(obj, worldRay, inheritedClip, filters, ref found, ref best, ref hit);
+    }
+
+    private static void PickWalkCore(
         ScopeObject obj,
         ScopeRay worldRay,
         ScopeClipVolume inheritedClip,
@@ -371,9 +490,9 @@ public sealed class Scope : ScopeContainer
 
         if (obj is ScopeContainer childrenOwner)
         {
-            var children = childrenOwner.Children;
+            var children = childrenOwner.ChildrenRaw;
             for (int i = 0; i < children.Count; i++)
-                PickWalk(children[i], worldRay, clip, filters, ref found, ref best, ref hit);
+                PickWalkCore(children[i], worldRay, clip, filters, ref found, ref best, ref hit);
         }
     }
 }

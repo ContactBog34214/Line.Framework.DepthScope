@@ -5,23 +5,52 @@ namespace Line.Framework.DepthScope.Graphics;
 /// </summary>
 public sealed class ScopeVertexSink : IScopeVertexWriter
 {
+    private readonly Lock _lock = new();
     private readonly List<ScopeVertex> list = [];
 
     /// <summary>已写入的顶点数。</summary>
-    public int Count => list.Count;
+    public int Count
+    {
+        get
+        {
+            lock (_lock)
+                return list.Count;
+        }
+    }
 
-    /// <summary>已写入的顶点（只读视图）。</summary>
-    public ReadOnlySpan<ScopeVertex> Span => System.Runtime.InteropServices.CollectionsMarshal.AsSpan(list);
+    /// <summary>已写入的顶点（线程安全的只读快照）。</summary>
+    public ReadOnlySpan<ScopeVertex> Span
+    {
+        get
+        {
+            lock (_lock)
+                return list.ToArray();
+        }
+    }
+
+    /// <summary>内部读取（调用方需持有框架共享门且不跨操作保存 span）。</summary>
+    internal ReadOnlySpan<ScopeVertex> SpanRaw =>
+        System.Runtime.InteropServices.CollectionsMarshal.AsSpan(list);
+
+    /// <summary>内部访问原始列表（调用方需持有框架共享门）。</summary>
+    internal List<ScopeVertex> Raw => list;
 
     /// <summary>清空。</summary>
-    public void Clear() => list.Clear();
+    public void Clear()
+    {
+        lock (_lock)
+            list.Clear();
+    }
 
     /// <inheritdoc/>
     public void Triangle(in ScopeVertex v0, in ScopeVertex v1, in ScopeVertex v2)
     {
-        list.Add(v0);
-        list.Add(v1);
-        list.Add(v2);
+        lock (_lock)
+        {
+            list.Add(v0);
+            list.Add(v1);
+            list.Add(v2);
+        }
     }
 
     /// <inheritdoc/>
@@ -37,19 +66,29 @@ public sealed class ScopeVertexSink : IScopeVertexWriter
     }
 
     /// <summary>直接追加一个顶点（供合并 / 缓存复制路径使用）。</summary>
-    public void Add(in ScopeVertex v) => list.Add(v);
+    public void Add(in ScopeVertex v)
+    {
+        lock (_lock)
+            list.Add(v);
+    }
 
     /// <summary>批量追加。</summary>
     public void AddRange(ReadOnlySpan<ScopeVertex> vertices)
     {
-        for (int i = 0; i < vertices.Length; i++)
-            list.Add(vertices[i]);
+        lock (_lock)
+        {
+            for (int i = 0; i < vertices.Length; i++)
+                list.Add(vertices[i]);
+        }
     }
 
     /// <summary>丢掉最后一个顶点（对齐到三角形边界用）。</summary>
     public void RemoveLast()
     {
-        if (list.Count > 0)
-            list.RemoveAt(list.Count - 1);
+        lock (_lock)
+        {
+            if (list.Count > 0)
+                list.RemoveAt(list.Count - 1);
+        }
     }
 }

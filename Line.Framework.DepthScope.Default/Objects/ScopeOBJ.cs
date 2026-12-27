@@ -25,7 +25,14 @@ public sealed class ScopeOBJ : ScopeContainer
     private readonly Dictionary<string, ScopeMeshPart> nameIndex = [];
 
     /// <summary>子网格（<c>ScopeMeshPart</c>），顺序 = OBJ 中首次出现的顺序。</summary>
-    public IReadOnlyList<ScopeMeshPart> Parts => parts;
+    public IReadOnlyList<ScopeMeshPart> Parts
+    {
+        get
+        {
+            lock (FrameworkSync.Gate)
+                return parts.ToArray();
+        }
+    }
 
     private ScopeOBJ() { }
 
@@ -139,6 +146,12 @@ public sealed class ScopeOBJ : ScopeContainer
     /// <returns>找到了对应子网格并设置成功时为 true。</returns>
     public bool SetMaterial(string name, ScopeMaterial material)
     {
+        lock (FrameworkSync.Gate)
+            return SetMaterialByNameCore(name, material);
+    }
+
+    private bool SetMaterialByNameCore(string name, ScopeMaterial material)
+    {
         if (string.IsNullOrEmpty(name) || !nameIndex.TryGetValue(name, out var part))
             return false;
         part.Material = material;
@@ -147,6 +160,12 @@ public sealed class ScopeOBJ : ScopeContainer
 
     /// <summary>按子网格下标指定材质。</summary>
     public bool SetMaterial(int index, ScopeMaterial material)
+    {
+        lock (FrameworkSync.Gate)
+            return SetMaterialByIndexCore(index, material);
+    }
+
+    private bool SetMaterialByIndexCore(int index, ScopeMaterial material)
     {
         if (index < 0 || index >= parts.Count)
             return false;
