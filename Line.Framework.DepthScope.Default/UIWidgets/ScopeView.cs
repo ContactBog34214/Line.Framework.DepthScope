@@ -99,15 +99,11 @@ public sealed class ScopeView : UIContainer
     }
 
     /// <summary>
-    /// 超采样倍率（正数，夹在 0.05..8）：按该倍数渲染再降采样回 1×。
-    /// 渲染分辨率取「较长边 × 倍数（向上取整）」，另一边按原宽高比（向上取整）。
-    /// 是否用 RGSS 见 <see cref="RGSS"/>。
-    /// </summary>
-    /// <summary>
-    /// 渲染视距（世界单位；&lt;= 0 = 不限制，默认）。
+    /// 渲染视距（世界单位；&lt;= 0 = 不限制，默认 0）。
     /// <para>
-    /// 超过视距的几何会被裁掉：CPU 侧中心点超出视距的块不产出顶点，
-    /// GPU 侧远裁剪面也同步裁到该距离（横跨视距边界的三角形被裁断）。
+    /// 按三角面裁剪：顶点到相机沿相机朝向的深度超过视距时，
+    /// 该三角形会被「深度平面」截断（跨边界的面按交点截断），完全在外的剔除；
+    /// 视距外是否再淡出一条带见 <see cref="RenderDistanceFade"/>。
     /// </para>
     /// </summary>
     public float RenderDistance
@@ -143,6 +139,11 @@ public sealed class ScopeView : UIContainer
         }
     }
 
+    /// <summary>
+    /// 超采样倍率（正数，夹在 0.05..8）：按该倍数渲染再降采样回 1×。
+    /// 渲染分辨率取「较长边 × 倍数（向上取整）」，另一边按原宽高比（向上取整）。
+    /// 是否用 RGSS 见 <see cref="RGSS"/>。
+    /// </summary>
     public float ResolutionScale
     {
         get => resolutionScale;

@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using Stopwatch = System.Diagnostics.Stopwatch;
 using System.Numerics;
 using System.Reflection;
 using Line.Framework;
@@ -24,6 +23,7 @@ using Line.Framework.Resource;
 using Line.Framework.Resource.Graphic;
 using Line.Framework.Types;
 using Line.Framework.UI;
+using Stopwatch = System.Diagnostics.Stopwatch;
 
 namespace Example;
 
@@ -71,10 +71,8 @@ public static class Program
         // 默认走 SDL3 自带的 GPU 后端；--veldrid 切 Veldrid；
         // --vgpu 把后端设备包进 VGraphicsDevice（可运行中切换后端，验证 VGPU 兼容性）
         GPUModule gpuModule =
-            args.Contains("--vgpu")
-                ? new VGraphicsGPUModule { Backend = GraphicBackend.Vulkan }
-            : args.Contains("--veldrid")
-                ? new VeldridGPUModule { Backend = GraphicBackend.Vulkan }
+            args.Contains("--vgpu") ? new VGraphicsGPUModule { Backend = GraphicBackend.Vulkan }
+            : args.Contains("--veldrid") ? new VeldridGPUModule { Backend = GraphicBackend.Vulkan }
             : new SDL3GPUModule { Backend = GraphicBackend.Vulkan };
         var inputModule = new InputModule { AutoMountDefaultHandlers = true };
         var ui = new UIModule();
@@ -223,9 +221,11 @@ public static class Program
         boxModel.Input.Manager.RegisterHandler(boxKeys);
 
         // ---- 贴图：解码内嵌的 PNG 并只绑到盒子的 -Z 面（index 5，默认相机看到的那面）----
-        using (var logoStream = Assembly
-            .GetExecutingAssembly()
-            .GetManifestResourceStream("Example.assets.-L-F.png"))
+        using (
+            var logoStream = Assembly
+                .GetExecutingAssembly()
+                .GetManifestResourceStream("Example.assets.-L-F.png")
+        )
         {
             if (logoStream != null)
             {
@@ -281,7 +281,10 @@ public static class Program
             Color = new RgbaFloat(0.6f, 0.9f, 0.5f, 1f),
             Roughness = 0.45f,
         };
-        pyramid.SetMaterial("base", new ScopeMaterial { Color = new RgbaFloat(0.35f, 0.5f, 0.3f, 1f) });
+        pyramid.SetMaterial(
+            "base",
+            new ScopeMaterial { Color = new RgbaFloat(0.35f, 0.5f, 0.3f, 1f) }
+        );
         scope.AddChild(pyramid);
 
         // ---- ScopeContainer 组合演示：容器把一组子对象当成一个整体来摆 ----
@@ -433,6 +436,7 @@ public static class Program
             Position = new Coord2(new Vector2(16f, 16f), Vector2.Zero),
             Size = new Coord2(new Vector2(110f, 110f), Vector2.Zero),
             TouchMode = TouchMode.None,
+            CursorPosition = new Coord2() { Scale = new(0.5f) },
         };
         root.AddChild(gizmoView);
 
@@ -503,6 +507,34 @@ public static class Program
         };
         root.AddChild(rgssButton);
         root.AddChild(rgssLabel);
+
+        // 渲染视距输入框：失焦时解析并应用（0 = 不限制）。渲染视距外的三角面会被裁掉。
+        var renderDistanceInput = new ScaleInput(value => view.RenderDistance = MathF.Max(value, 0f))
+        {
+            Name = "RenderDistanceInput",
+            FontId = mono,
+            FontSize = 22,
+            Text = "0",
+            Hint = "RenderDistance (0=off)",
+            BackgroundColor = new RgbaFloat(0.12f, 0.13f, 0.18f, 1f),
+            Position = new Coord2(new Vector2(140f, 170f), Vector2.Zero),
+            Size = new Coord2(new Vector2(320f, 44f), Vector2.Zero),
+        };
+        root.AddChild(renderDistanceInput);
+
+        // 渲染视距淡出距离输入框（0 = 硬裁）
+        var renderFadeInput = new ScaleInput(value => view.RenderDistanceFade = MathF.Max(value, 0f))
+        {
+            Name = "RenderDistanceFadeInput",
+            FontId = mono,
+            FontSize = 22,
+            Text = "0",
+            Hint = "RenderDistanceFade (0=hard)",
+            BackgroundColor = new RgbaFloat(0.12f, 0.13f, 0.18f, 1f),
+            Position = new Coord2(new Vector2(480f, 170f), Vector2.Zero),
+            Size = new Coord2(new Vector2(320f, 44f), Vector2.Zero),
+        };
+        root.AddChild(renderFadeInput);
 
         var chart = new PerformanceChart(
             null,
@@ -578,15 +610,15 @@ public static class Program
         // 输入框：点它可以把内部 UI 的焦点给到它；Screen 聚焦时键盘/文本会转发进来
         var screenInput = new UIInput()
         {
-                Name = "ScreenInput",
-                FontId = screenFonts,
-                FontSize = 18,
-                Text = "hello from 3D screen",
-                Hint = "type here...",
-                BackgroundColor = new RgbaFloat(0.16f, 0.2f, 0.32f, 1f),
-                Position = new Coord2(new Vector2(10f, 62f), Vector2.Zero),
-                Size = new Coord2(new Vector2(220f, 30f), Vector2.Zero),
-            };
+            Name = "ScreenInput",
+            FontId = screenFonts,
+            FontSize = 18,
+            Text = "hello from 3D screen",
+            Hint = "type here...",
+            BackgroundColor = new RgbaFloat(0.16f, 0.2f, 0.32f, 1f),
+            Position = new Coord2(new Vector2(10f, 62f), Vector2.Zero),
+            Size = new Coord2(new Vector2(220f, 30f), Vector2.Zero),
+        };
         screen.Root.AddChild(screenInput);
 
         // 屏内按钮：点击计数 +1（走 Scope → Screen 的输入转发）
@@ -683,9 +715,18 @@ public static class Program
 
         (UIText Label, Vector3 Tip)[] axisLabels =
         [
-            (MakeAxisLabel("AxisLabelX", "X", new RgbaFloat(1f, 0.4f, 0.4f, 1f)), new Vector3(1.3f, 0f, 0f)),
-            (MakeAxisLabel("AxisLabelY", "Y", new RgbaFloat(0.45f, 1f, 0.5f, 1f)), new Vector3(0f, 1.3f, 0f)),
-            (MakeAxisLabel("AxisLabelZ", "Z", new RgbaFloat(0.5f, 0.7f, 1f, 1f)), new Vector3(0f, 0f, 1.3f)),
+            (
+                MakeAxisLabel("AxisLabelX", "X", new RgbaFloat(1f, 0.4f, 0.4f, 1f)),
+                new Vector3(1.3f, 0f, 0f)
+            ),
+            (
+                MakeAxisLabel("AxisLabelY", "Y", new RgbaFloat(0.45f, 1f, 0.5f, 1f)),
+                new Vector3(0f, 1.3f, 0f)
+            ),
+            (
+                MakeAxisLabel("AxisLabelZ", "Z", new RgbaFloat(0.5f, 0.7f, 1f, 1f)),
+                new Vector3(0f, 0f, 1.3f)
+            ),
         ];
 
         // ---- 自由相机输入：WASD 前后左右、Space 上升、Shift 下降、鼠标锁相对模式控制视角 ----
@@ -856,7 +897,10 @@ public static class Program
             Vector2 pointerUi = inputModule.Legacy.CursorPosition;
             ScopeHit screenHit = default;
             bool pointerOnScreen = false;
-            if (view.TryGetRay(pointerUi, out var pointerRay) && scope.TryPick(pointerRay, out screenHit))
+            if (
+                view.TryGetRay(pointerUi, out var pointerRay)
+                && scope.TryPick(pointerRay, out screenHit)
+            )
                 pointerOnScreen = ReferenceEquals(screenHit.Target, screen);
             screen.SetPointer(pointerOnScreen, pointerOnScreen ? screenHit.UV : screen.PointerUV);
 
@@ -877,7 +921,6 @@ public static class Program
             // UI 屏：左右摇摆着面向相机；每帧把 UI 子树重画到离屏纹理（必须在主 UI 合成之前）
             screen.Rotation = new Vector3d(0f, MathF.Sin(t * 0.7f) * 28f, 0f);
             screen.Render();
-
 
             double spent = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             updateMs = updateMs <= 0 ? spent : updateMs * 0.9 + spent * 0.1;
@@ -901,6 +944,7 @@ public static class Program
             }
         };
     }
+
     /// <summary>程序化法线贴图：正弦波纹（切线空间法线编码成 RGBA8），示例用。</summary>
     static ITexture CreateRippleNormalTexture(IGraphicsDevice device, int size)
     {
