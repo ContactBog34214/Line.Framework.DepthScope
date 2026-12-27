@@ -115,7 +115,7 @@ public sealed class ScopeRenderer : IDisposable
     public float SsaoRadius { get; set; } = 32f;
 
     /// <summary>SSAO 深度偏移（世界单位，默认 3）。</summary>
-    public float SsaoBias { get; set; } = 2f;
+    public float SsaoBias { get; set; } = 4f;
 
     /// <summary>SSAO 强度（0..1，默认 0.9：最终 ao = mix(1, ao, 强度)）。</summary>
     public float SsaoStrength { get; set; } = 0.7f;
@@ -3651,7 +3651,10 @@ void main()
 
     float ao = 1.0 - occ / float(SAMPLES);
     ao = pow(clamp(ao, 0.0, 1.0), Params.w);
-    ao = mix(1.0, ao, Params.z);
+    // 掠射角抑制：表面越接近与视线平行，半球采样越容易自遮挡成条纹 → 按 N·V 淡出 AO
+    float facing = clamp(dot(N, -normalize(p)), 0.0, 1.0);
+    float strength = Params.z * smoothstep(0.08, 0.45, facing);
+    ao = mix(1.0, ao, strength);
     fsout_Color = vec4(vec3(ao), 1.0);
 }";
 
