@@ -60,8 +60,11 @@ public sealed class ScopeRenderer : IDisposable
 
     private const int SlotCountLimit = 2;
 
-    /// <summary>降采样 / 还原 pass 的 UBO：vec4 UvScaleAndStep + vec4 Params + vec4 Bloom + vec4 Flare。</summary>
-    private const int ResolveUniformBytes = 64;
+    /// <summary>
+    /// 降采样 / 还原 pass 的 UBO：UvScaleAndStep / Params / Bloom / Flare / Tone / Fog /
+    /// FogColor / Vignette = 8 × vec4 = 128 字节。
+    /// </summary>
+    private const int ResolveUniformBytes = 128;
 
     /// <summary>Bloom pass 的 UBO：vec4 Params + vec4 Params2。</summary>
     private const int BloomUniformBytes = 32;
@@ -93,6 +96,36 @@ public sealed class ScopeRenderer : IDisposable
 
     /// <summary>是否开启 Bloom（默认开启）。</summary>
     public bool BloomEnabled { get; set; } = true;
+
+    /// <summary>是否开启色调映射（ACES，默认开启）。</summary>
+    public bool ToneMappingEnabled { get; set; } = true;
+
+    /// <summary>曝光（色调映射前乘，默认 1.0）。</summary>
+    public float Exposure { get; set; } = 1.0f;
+
+    /// <summary>是否开启距离雾（默认开启；按相机视线深度从 FogStart 到 FogEnd 混到 FogColor）。</summary>
+    public bool FogEnabled { get; set; } = true;
+
+    /// <summary>雾起始深度（世界单位，默认 1200）。</summary>
+    public float FogStart { get; set; } = 1200f;
+
+    /// <summary>雾完全覆盖的深度（世界单位，默认 4000）。</summary>
+    public float FogEnd { get; set; } = 4000f;
+
+    /// <summary>雾颜色。</summary>
+    public RgbaFloat FogColor { get; set; } = new(0.06f, 0.07f, 0.10f, 1f);
+
+    /// <summary>是否开启暗角（默认开启）。</summary>
+    public bool VignetteEnabled { get; set; } = true;
+
+    /// <summary>暗角强度（0..1，默认 0.35）。</summary>
+    public float VignetteStrength { get; set; } = 0.35f;
+
+    /// <summary>暗角内径（归一化到屏幕中心距角 1.0，默认 0.55）。</summary>
+    public float VignetteInner { get; set; } = 0.55f;
+
+    /// <summary>暗角外径（默认 1.1）。</summary>
+    public float VignetteOuter { get; set; } = 1.1f;
 
     /// <summary>Bloom 阈值：亮度超过它的像素才会溢光（0..1，默认 0.75）。</summary>
     public float BloomThreshold { get; set; } = 0.75f;
@@ -276,6 +309,7 @@ public sealed class ScopeRenderer : IDisposable
     private ITexture resolveSceneAoTex;
     private ITexture resolveSceneSsrTex;
     private ITexture resolveSceneFlareTex;
+    private ITexture resolveSceneDepthTex;
     private uint sceneWidth;
     private uint sceneHeight;
     private IGraphicsFence sceneFence; // 上一次提交的 fence：它跑完（还原 pass 读完场景目标）前不能复用场景目标
@@ -398,6 +432,12 @@ public sealed class ScopeRenderer : IDisposable
                     new()
                     {
                         Name = "Flare",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "Depth",
                         Kind = ResourceKind.TextureSampler,
                         Stages = ShaderStage.Fragment,
                     },
@@ -896,6 +936,27 @@ public sealed class ScopeRenderer : IDisposable
         data[13] = flareOn ? 1f : 0f;
         data[14] = 0f;
         data[15] = 0f;
+        // vec4 Tone：x = 曝光，y = 是否启用
+        data[16] = Exposure;
+        data[17] = ToneMappingEnabled ? 1f : 0f;
+        data[18] = 0f;
+        data[19] = 0f;
+        // vec4 Fog：x = 起始深度，y = 结束深度，z = far（把打包线性深度还原成世界深度）
+        data[20] = MathF.Max(FogStart, 0f);
+        data[21] = MathF.Max(FogEnd, FogStart + 1e-3f);
+        data[22] = MathF.Max(effectiveFar, 1e-3f);
+        data[23] = FogEnabled ? 1f : 0f;
+        // vec4 FogColor
+        RgbaFloat fc = FogColor;
+        data[24] = fc.R;
+        data[25] = fc.G;
+        data[26] = fc.B;
+        data[27] = 0f;
+        // vec4 Vignette：x = 强度，y = 内径，z = 外径，w = 是否启用
+        data[28] = Math.Clamp(VignetteStrength, 0f, 1f);
+        data[29] = VignetteInner;
+        data[30] = MathF.Max(VignetteOuter, VignetteInner + 1e-3f);
+        data[31] = VignetteEnabled ? 1f : 0f;
 
         slot.ResolveBuffer.Update(0, MemoryMarshal.AsBytes(data));
     }
@@ -1423,6 +1484,12 @@ public sealed class ScopeRenderer : IDisposable
                     new()
                     {
                         Name = "Flare",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "Depth",
                         Kind = ResourceKind.TextureSampler,
                         Stages = ShaderStage.Fragment,
                     },
@@ -2106,12 +2173,14 @@ public sealed class ScopeRenderer : IDisposable
         ITexture aoTex = ssaoOn ? aoTargetA.ColorTextures[0] : whiteTexture;
         ITexture ssrTex = ssrOn ? ssrTarget.ColorTextures[0] : whiteTexture;
         ITexture flareTex = flareOn ? flareTarget.ColorTextures[0] : whiteTexture;
+        ITexture depthTex = gbufTarget.ColorTextures[2];
         if (
             resolveSceneSet != null
             && ReferenceEquals(resolveSceneBloomTex, bloomTex)
             && ReferenceEquals(resolveSceneAoTex, aoTex)
             && ReferenceEquals(resolveSceneSsrTex, ssrTex)
             && ReferenceEquals(resolveSceneFlareTex, flareTex)
+            && ReferenceEquals(resolveSceneDepthTex, depthTex)
         )
             return resolveSceneSet;
 
@@ -2127,6 +2196,7 @@ public sealed class ScopeRenderer : IDisposable
                     ResourceBinding.FromTextureSampler(aoTex),
                     ResourceBinding.FromTextureSampler(ssrTex),
                     ResourceBinding.FromTextureSampler(flareTex),
+                    ResourceBinding.FromTextureSampler(depthTex, shadowSampler),
                 ],
             }
         );
@@ -2134,6 +2204,7 @@ public sealed class ScopeRenderer : IDisposable
         resolveSceneAoTex = aoTex;
         resolveSceneSsrTex = ssrTex;
         resolveSceneFlareTex = flareTex;
+        resolveSceneDepthTex = depthTex;
         return resolveSceneSet;
     }
 
@@ -2712,6 +2783,7 @@ public sealed class ScopeRenderer : IDisposable
         sceneBloomSampleSet = null;
         resolveSceneSet = null;
         resolveSceneBloomTex = null;
+        resolveSceneDepthTex = null;
         lightingSet = null;
         lightingShadowTex = null;
         lightingAlbedoTex = null;
@@ -3389,6 +3461,7 @@ layout(set = 0, binding = 1) uniform sampler2D _bloom;
 layout(set = 0, binding = 2) uniform sampler2D _ssao;
 layout(set = 0, binding = 3) uniform sampler2D _ssr;
 layout(set = 0, binding = 4) uniform sampler2D _flare;
+layout(set = 0, binding = 5) uniform sampler2D _depth;
 
 layout(set = 1, binding = 0, std140) uniform Resolve
 {
@@ -3396,7 +3469,23 @@ layout(set = 1, binding = 0, std140) uniform Resolve
     vec4 Params;         // x = 模式（0 = 单点，1 = RGSS 4 点）
     vec4 Bloom;          // x = 强度，y = 是否启用 Bloom，z = 是否启用 SSR
     vec4 Flare;          // x = 强度，y = 是否启用光晕
+    vec4 Tone;           // x = 曝光，y = 是否启用色调映射（ACES）
+    vec4 Fog;            // x = 起始深度, y = 结束深度, z = far, w = 是否启用
+    vec4 FogColor;       // rgb = 雾颜色
+    vec4 Vignette;       // x = 强度, y = 内径, z = 外径, w = 是否启用
 };
+
+float DecodeSceneDepth(vec3 c)
+{
+    vec3 b = floor(c * 255.0 + 0.5);
+    return (b.r * 65536.0 + b.g * 256.0 + b.b) / 16777215.0;
+}
+
+// ACES 电影级色调映射（Narkowicz 拟合）
+vec3 ToneMapACES(vec3 x)
+{
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
 
 // 预乘 → 直通：UI 主 pass 是 SrcAlpha 直通混合，拿到预乘纹理会被乘两次而发暗。
 vec4 Unpremultiply(vec4 s)
@@ -3458,6 +3547,30 @@ void main()
             texture(_flare, gv + vec2(0.0, -r)).rgb
         ) * vec3(1.0, 0.85, 0.6) * 0.16;
         c.rgb += fl * Flare.x;
+    }
+
+    // 距离雾：按场景深度从 FogStart 到 FogEnd 混向雾色（背景不混）
+    if (Fog.w > 0.5)
+    {
+        float dRaw = DecodeSceneDepth(texture(_depth, fsin_UV).rgb);
+        if (dRaw < 0.9995)
+        {
+            float z = dRaw * Fog.z;
+            float fogT = clamp((z - Fog.x) / max(Fog.y - Fog.x, 1e-3), 0.0, 1.0);
+            c.rgb = mix(c.rgb, FogColor.rgb, fogT);
+        }
+    }
+
+    // 色调映射（ACES）：曝光 → 映射
+    if (Tone.y > 0.5)
+        c.rgb = ToneMapACES(c.rgb * Tone.x);
+
+    // 暗角：按到屏幕中心的距离平滑压暗边缘
+    if (Vignette.w > 0.5)
+    {
+        float dist = distance(fsin_UV, vec2(0.5)) * 1.41421356;
+        float v = 1.0 - Vignette.x * smoothstep(Vignette.y, Vignette.z, dist);
+        c.rgb *= v;
     }
 
     fsout_Color = vec4(min(c.rgb, vec3(1.0)), c.a);
