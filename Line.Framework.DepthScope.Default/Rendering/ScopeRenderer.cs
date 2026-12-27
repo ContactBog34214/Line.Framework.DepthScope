@@ -106,13 +106,13 @@ public sealed class ScopeRenderer : IDisposable
     public bool SsaoEnabled { get; set; } = true;
 
     /// <summary>SSAO 采样半径（世界单位，默认 70）。</summary>
-    public float SsaoRadius { get; set; } = 70f;
+    public float SsaoRadius { get; set; } = 32f;
 
     /// <summary>SSAO 深度偏移（世界单位，默认 3）。</summary>
-    public float SsaoBias { get; set; } = 3f;
+    public float SsaoBias { get; set; } = 2f;
 
     /// <summary>SSAO 强度（0..1，默认 0.9：最终 ao = mix(1, ao, 强度)）。</summary>
-    public float SsaoStrength { get; set; } = 0.9f;
+    public float SsaoStrength { get; set; } = 0.7f;
 
     /// <summary>SSAO 对比度（pow 指数，默认 1.5）。</summary>
     public float SsaoPower { get; set; } = 1.5f;
@@ -2987,9 +2987,14 @@ void main()
             continue;
 
         float sz = SampleLinearZ(suv);
-        // 遮挡体（场景表面）比采样点更靠近相机 → 计入遮蔽
-        if (sz + Params.y < sp.z)
-            occ += 1.0;
+        // 遮挡体（场景表面）比采样点更靠近相机 → 计入遮蔽；
+        // 但要按「深度差 vs 半径」做范围衰减，否则远处物体的深度差会制造大块光晕
+        float diff = sp.z - sz;
+        if (diff > Params.y)
+        {
+            float rc = clamp(radius / max(abs(diff), 1e-3), 0.0, 1.0);
+            occ += rc * rc;
+        }
     }
 
     float ao = 1.0 - occ / float(SAMPLES);
