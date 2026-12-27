@@ -130,13 +130,16 @@ public sealed class ScopeCamera
     /// <summary>只有旋转的相机矩阵（双精度，不含平移）。</summary>
     private Matrix4x4d GetRotationOnlyWorld() => ScopeObject.RotationFromEuler(rotation.Value);
 
-    /// <summary>用给定宽高比构投影矩阵（双精度；深度 0..1，NDC y 向上）。</summary>
-    private Matrix4x4d GetProjectionD(Vector2 viewportSize)
+    /// <summary>
+    /// 投影矩阵（双精度；深度 0..1，NDC y 向上，只含投影不含相机旋转/平移）。
+    /// <para>SSAO / SSR 这类后处理要用 M33 / M43 从线性 z 反推 NDC z。</para>
+    /// </summary>
+    public Matrix4x4d GetProjectionD(Vector2 viewportSize, double? farOverride = null)
     {
         float aspect = viewportSize.Y > 0.001f ? viewportSize.X / viewportSize.Y : 1f;
         float fov = Math.Clamp(fieldOfView.Value, 1f, 179f);
         double n = MathF.Max(near.Value, 0.001f);
-        double f = MathF.Max(far.Value, (float)n + 0.001f);
+        double f = MathF.Max((float)(farOverride ?? far.Value), (float)(n + 0.001d));
         double t = Math.Tan(fov * (Math.PI / 180d) * 0.5d);
 
         // 行向量：clip = v * P
@@ -158,12 +161,12 @@ public sealed class ScopeCamera
     /// 绝对世界坐标的 视图 × 投影 矩阵（双精度，<c>v * ViewProjection</c>）。
     /// 视口尺寸决定投影宽高比。
     /// </summary>
-    public Matrix4x4d GetViewProjectionD(Vector2 viewportSize)
+    public Matrix4x4d GetViewProjectionD(Vector2 viewportSize, double? farOverride = null)
     {
         Matrix4x4d world = GetWorldMatrix();
         if (!Matrix4x4d.Invert(world, out var view))
             view = Matrix4x4d.Identity;
-        return view * GetProjectionD(viewportSize);
+        return view * GetProjectionD(viewportSize, farOverride);
     }
 
     /// <summary>视图 × 投影矩阵（float，行向量约定）。视口尺寸决定投影宽高比。</summary>
@@ -175,12 +178,15 @@ public sealed class ScopeCamera
     /// 渲染器已先把顶点减去了相机位置（double 减法）再转 float，
     /// 这样世界坐标再大（几百万单位）顶点精度也不会抖。
     /// </summary>
-    public Matrix4x4 GetCameraRelativeViewProjection(Vector2 viewportSize)
+    public Matrix4x4 GetCameraRelativeViewProjection(
+        Vector2 viewportSize,
+        double? farOverride = null
+    )
     {
         Matrix4x4d rot = GetRotationOnlyWorld();
         if (!Matrix4x4d.Invert(rot, out var viewRot))
             viewRot = Matrix4x4d.Identity;
-        return (viewRot * GetProjectionD(viewportSize)).ToFloat();
+        return (viewRot * GetProjectionD(viewportSize, farOverride)).ToFloat();
     }
 
     /// <summary>

@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using Stopwatch = System.Diagnostics.Stopwatch;
 using System.Numerics;
 using System.Reflection;
 using Line.Framework;
@@ -24,6 +23,7 @@ using Line.Framework.Resource;
 using Line.Framework.Resource.Graphic;
 using Line.Framework.Types;
 using Line.Framework.UI;
+using Stopwatch = System.Diagnostics.Stopwatch;
 
 namespace Example;
 
@@ -71,10 +71,8 @@ public static class Program
         // 默认走 SDL3 自带的 GPU 后端；--veldrid 切 Veldrid；
         // --vgpu 把后端设备包进 VGraphicsDevice（可运行中切换后端，验证 VGPU 兼容性）
         GPUModule gpuModule =
-            args.Contains("--vgpu")
-                ? new VGraphicsGPUModule { Backend = GraphicBackend.Vulkan }
-            : args.Contains("--veldrid")
-                ? new VeldridGPUModule { Backend = GraphicBackend.Vulkan }
+            args.Contains("--vgpu") ? new VGraphicsGPUModule { Backend = GraphicBackend.Vulkan }
+            : args.Contains("--veldrid") ? new VeldridGPUModule { Backend = GraphicBackend.Vulkan }
             : new SDL3GPUModule { Backend = GraphicBackend.Vulkan };
         var inputModule = new InputModule { AutoMountDefaultHandlers = true };
         var ui = new UIModule();
@@ -164,7 +162,32 @@ public static class Program
         scope.Camera.Position = new Vector3d(0f, 0f, -520f);
         scope.Camera.FieldOfView = 55f;
 
-        var boxMat = new ScopeMaterial { Color = new RgbaFloat(0.45f, 0.55f, 1f, 1f) };
+        // ---- 多光源：一盏方向光（主光）+ 一盏绕场转的点光（暖色）----
+        var sunLight = new ScopeLight
+        {
+            Type = ScopeLightType.Directional,
+            Direction = new Vector3d(0.3d, -0.7d, -0.5d),
+            Color = new RgbaFloat(1f, 0.96f, 0.9f, 1f),
+            Intensity = 0.7f,
+            CastShadows = new(true, false),
+            ShadowBias = new(0.002f),
+        };
+        var lampLight = new ScopeLight
+        {
+            Type = ScopeLightType.Point,
+            Position = new Vector3d(-180d, 40d, -140d),
+            Color = new RgbaFloat(1f, 0.55f, 0.25f, 1f),
+            Intensity = 4f,
+            Range = 420f,
+        };
+        scope.AddChild(sunLight);
+        scope.AddChild(lampLight);
+
+        var boxMat = new ScopeMaterial
+        {
+            Color = new RgbaFloat(0.45f, 0.55f, 1f, 1f),
+            Roughness = 0.55f,
+        };
         var boxModel = new ScopeBox
         {
             Name = "Box",
@@ -198,9 +221,11 @@ public static class Program
         boxModel.Input.Manager.RegisterHandler(boxKeys);
 
         // ---- 贴图：解码内嵌的 PNG 并只绑到盒子的 -Z 面（index 5，默认相机看到的那面）----
-        using (var logoStream = Assembly
-            .GetExecutingAssembly()
-            .GetManifestResourceStream("Example.assets.-L-F.png"))
+        using (
+            var logoStream = Assembly
+                .GetExecutingAssembly()
+                .GetManifestResourceStream("Example.assets.-L-F.png")
+        )
         {
             if (logoStream != null)
             {
@@ -213,11 +238,21 @@ public static class Program
             }
         }
 
+        // 程序化法线贴图（64x64 波纹）：切线空间法线，正常化后打包成 RGB
+        var normalTex = CreateRippleNormalTexture(gpuModule.Device, 64);
+
         var ball = new ScopeBall
         {
             Name = "Ball",
             Radius = 70f,
-            Material = new ScopeMaterial { Color = new RgbaFloat(1f, 0.55f, 0.35f, 1f) },
+            Material = new ScopeMaterial
+            {
+                Color = new RgbaFloat(1f, 0.55f, 0.35f, 1f),
+                Metallic = 0.35f,
+                Roughness = 0.4f,
+                NormalTexture = normalTex,
+                NormalStrength = 0.6f,
+            },
         };
         ball.Position = new Vector3d(-210f, 20f, -40f);
         scope.AddChild(ball);
@@ -231,6 +266,7 @@ public static class Program
             {
                 Color = new RgbaFloat(0.4f, 0.9f, 0.8f, 0.35f),
                 Transparent = true,
+                Roughness = 0.2f,
             },
         };
         glass.Position = new Vector3d(210f, -30f, 30f);
@@ -240,8 +276,15 @@ public static class Program
         var pyramid = ScopeOBJ.Parse(PyramidObj);
         pyramid.Name = "Pyramid";
         pyramid.Position = new Vector3d(0f, 150f, 40f);
-        pyramid.Material = new ScopeMaterial { Color = new RgbaFloat(0.6f, 0.9f, 0.5f, 1f) };
-        pyramid.SetMaterial("base", new ScopeMaterial { Color = new RgbaFloat(0.35f, 0.5f, 0.3f, 1f) });
+        pyramid.Material = new ScopeMaterial
+        {
+            Color = new RgbaFloat(0.6f, 0.9f, 0.5f, 1f),
+            Roughness = 0.45f,
+        };
+        pyramid.SetMaterial(
+            "base",
+            new ScopeMaterial { Color = new RgbaFloat(0.35f, 0.5f, 0.3f, 1f) }
+        );
         scope.AddChild(pyramid);
 
         // ---- ScopeContainer 组合演示：容器把一组子对象当成一个整体来摆 ----
@@ -289,6 +332,20 @@ public static class Program
         };
         scope.AddChild(cluster);
 
+        // 地面（实心薄板）：让阴影贴图有个能看出投影的平面（细网格线上看不出来）
+        var floor = new ScopeBox
+        {
+            Name = "Floor",
+            Size = new Vector3(1400f, 8f, 1400f),
+            Position = new Vector3d(0f, 236f, 200f),
+            Material = new ScopeMaterial
+            {
+                Color = new RgbaFloat(0.26f, 0.28f, 0.34f, 1f),
+                Roughness = 0.9f,
+            },
+        };
+        scope.AddChild(floor);
+
         // 地面网格：XZ 平面上的等距线，放到物体下方（世界 +Y 向下）
         var grid = new ScopeGrid
         {
@@ -308,7 +365,7 @@ public static class Program
             Position = new Coord2(Vector2.Zero, Vector2.Zero),
             Size = new Coord2(Vector2.Zero, Vector2.One),
             TouchMode = TouchMode.All,
-            ResolutionScale = 2f, // 超采样倍率（正数）
+            ResolutionScale = 0.5f, // 渲染倍率（0.5 = 半分辨率渲染再放大）
             RGSS = true, // 旋转网格 4 点降采样（按钮切换）
         };
         root.AddChild(view);
@@ -379,6 +436,7 @@ public static class Program
             Position = new Coord2(new Vector2(16f, 16f), Vector2.Zero),
             Size = new Coord2(new Vector2(110f, 110f), Vector2.Zero),
             TouchMode = TouchMode.None,
+            CursorPosition = new Coord2() { Scale = new(0.5f) },
         };
         root.AddChild(gizmoView);
 
@@ -449,6 +507,34 @@ public static class Program
         };
         root.AddChild(rgssButton);
         root.AddChild(rgssLabel);
+
+        // 渲染视距输入框：失焦时解析并应用（0 = 不限制）。渲染视距外的三角面会被裁掉。
+        var renderDistanceInput = new ScaleInput(value => view.RenderDistance = MathF.Max(value, 0f))
+        {
+            Name = "RenderDistanceInput",
+            FontId = mono,
+            FontSize = 22,
+            Text = "0",
+            Hint = "RenderDistance (0=off)",
+            BackgroundColor = new RgbaFloat(0.12f, 0.13f, 0.18f, 1f),
+            Position = new Coord2(new Vector2(140f, 170f), Vector2.Zero),
+            Size = new Coord2(new Vector2(320f, 44f), Vector2.Zero),
+        };
+        root.AddChild(renderDistanceInput);
+
+        // 渲染视距淡出距离输入框（0 = 硬裁）
+        var renderFadeInput = new ScaleInput(value => view.RenderDistanceFade = MathF.Max(value, 0f))
+        {
+            Name = "RenderDistanceFadeInput",
+            FontId = mono,
+            FontSize = 22,
+            Text = "0",
+            Hint = "RenderDistanceFade (0=hard)",
+            BackgroundColor = new RgbaFloat(0.12f, 0.13f, 0.18f, 1f),
+            Position = new Coord2(new Vector2(480f, 170f), Vector2.Zero),
+            Size = new Coord2(new Vector2(320f, 44f), Vector2.Zero),
+        };
+        root.AddChild(renderFadeInput);
 
         var chart = new PerformanceChart(
             null,
@@ -524,15 +610,15 @@ public static class Program
         // 输入框：点它可以把内部 UI 的焦点给到它；Screen 聚焦时键盘/文本会转发进来
         var screenInput = new UIInput()
         {
-                Name = "ScreenInput",
-                FontId = screenFonts,
-                FontSize = 18,
-                Text = "hello from 3D screen",
-                Hint = "type here...",
-                BackgroundColor = new RgbaFloat(0.16f, 0.2f, 0.32f, 1f),
-                Position = new Coord2(new Vector2(10f, 62f), Vector2.Zero),
-                Size = new Coord2(new Vector2(220f, 30f), Vector2.Zero),
-            };
+            Name = "ScreenInput",
+            FontId = screenFonts,
+            FontSize = 18,
+            Text = "hello from 3D screen",
+            Hint = "type here...",
+            BackgroundColor = new RgbaFloat(0.16f, 0.2f, 0.32f, 1f),
+            Position = new Coord2(new Vector2(10f, 62f), Vector2.Zero),
+            Size = new Coord2(new Vector2(220f, 30f), Vector2.Zero),
+        };
         screen.Root.AddChild(screenInput);
 
         // 屏内按钮：点击计数 +1（走 Scope → Screen 的输入转发）
@@ -629,9 +715,18 @@ public static class Program
 
         (UIText Label, Vector3 Tip)[] axisLabels =
         [
-            (MakeAxisLabel("AxisLabelX", "X", new RgbaFloat(1f, 0.4f, 0.4f, 1f)), new Vector3(1.3f, 0f, 0f)),
-            (MakeAxisLabel("AxisLabelY", "Y", new RgbaFloat(0.45f, 1f, 0.5f, 1f)), new Vector3(0f, 1.3f, 0f)),
-            (MakeAxisLabel("AxisLabelZ", "Z", new RgbaFloat(0.5f, 0.7f, 1f, 1f)), new Vector3(0f, 0f, 1.3f)),
+            (
+                MakeAxisLabel("AxisLabelX", "X", new RgbaFloat(1f, 0.4f, 0.4f, 1f)),
+                new Vector3(1.3f, 0f, 0f)
+            ),
+            (
+                MakeAxisLabel("AxisLabelY", "Y", new RgbaFloat(0.45f, 1f, 0.5f, 1f)),
+                new Vector3(0f, 1.3f, 0f)
+            ),
+            (
+                MakeAxisLabel("AxisLabelZ", "Z", new RgbaFloat(0.5f, 0.7f, 1f, 1f)),
+                new Vector3(0f, 0f, 1.3f)
+            ),
         ];
 
         // ---- 自由相机输入：WASD 前后左右、Space 上升、Shift 下降、鼠标锁相对模式控制视角 ----
@@ -790,13 +885,22 @@ public static class Program
             pyramid.Rotation = new Vector3d(0f, t * 30f + 45f, 0f);
             // 容器整组旋转（子对象的位置/朝向都跟着转）
             cluster.Rotation = new Vector3d(0f, t * 55f, t * 18f);
+            // 点光绕场景转（暖色灯从左前扫到右前）
+            lampLight.Position = new Vector3d(
+                Math.Sin(t * 0.8) * 260d,
+                40d + Math.Sin(t * 1.3) * 60d,
+                -160d
+            );
 
             // 十字准心：每帧用当前指针（UI 空间）做一次拾取，更新屏上的准心位置
             // （不依赖鼠标移动事件：锁光标 / 程序改光标位置时也能跟手）
             Vector2 pointerUi = inputModule.Legacy.CursorPosition;
             ScopeHit screenHit = default;
             bool pointerOnScreen = false;
-            if (view.TryGetRay(pointerUi, out var pointerRay) && scope.TryPick(pointerRay, out screenHit))
+            if (
+                view.TryGetRay(pointerUi, out var pointerRay)
+                && scope.TryPick(pointerRay, out screenHit)
+            )
                 pointerOnScreen = ReferenceEquals(screenHit.Target, screen);
             screen.SetPointer(pointerOnScreen, pointerOnScreen ? screenHit.UV : screen.PointerUV);
 
@@ -817,7 +921,6 @@ public static class Program
             // UI 屏：左右摇摆着面向相机；每帧把 UI 子树重画到离屏纹理（必须在主 UI 合成之前）
             screen.Rotation = new Vector3d(0f, MathF.Sin(t * 0.7f) * 28f, 0f);
             screen.Render();
-
 
             double spent = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             updateMs = updateMs <= 0 ? spent : updateMs * 0.9 + spent * 0.1;
@@ -840,5 +943,39 @@ public static class Program
                     screenText.Text = screenLine;
             }
         };
+    }
+
+    /// <summary>程序化法线贴图：正弦波纹（切线空间法线编码成 RGBA8），示例用。</summary>
+    static ITexture CreateRippleNormalTexture(IGraphicsDevice device, int size)
+    {
+        var bytes = new byte[size * size * 4];
+        for (int y = 0; y < size; y++)
+        for (int x = 0; x < size; x++)
+        {
+            float u = x / (float)size;
+            float v = y / (float)size;
+            // 高度场 h = sin，法线 = 高度场的梯度（取负）
+            float dhdu = MathF.Cos(u * MathF.PI * 2f * 4f) * MathF.PI * 2f * 4f;
+            float dhdv = MathF.Cos(v * MathF.PI * 2f * 4f) * MathF.PI * 2f * 4f;
+            var n = Vector3.Normalize(new Vector3(-dhdu, -dhdv, 6f));
+            int o = (y * size + x) * 4;
+            bytes[o + 0] = (byte)Math.Clamp((n.X * 0.5f + 0.5f) * 255f, 0f, 255f);
+            bytes[o + 1] = (byte)Math.Clamp((n.Y * 0.5f + 0.5f) * 255f, 0f, 255f);
+            bytes[o + 2] = (byte)Math.Clamp((n.Z * 0.5f + 0.5f) * 255f, 0f, 255f);
+            bytes[o + 3] = 255;
+        }
+        var tex = device.ResourceFactory.CreateTexture(
+            new TextureCreateInfo
+            {
+                Width = (uint)size,
+                Height = (uint)size,
+                Format = PixelFormat.R8G8B8A8UNorm,
+                Usage = TextureUsage.Sampled,
+                MipLevels = 1,
+                ArrayLayers = 1,
+            }
+        );
+        tex.Update(bytes);
+        return tex;
     }
 }

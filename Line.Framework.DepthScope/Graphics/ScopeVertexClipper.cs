@@ -122,7 +122,8 @@ public static class ScopeVertexClipper
                 a.Color.B + (b.Color.B - a.Color.B) * f,
                 a.Color.A + (b.Color.A - a.Color.A) * f
             ),
-            Vector2.Lerp(a.UV, b.UV, f)
+            Vector2.Lerp(a.UV, b.UV, f),
+            Vector3.Lerp(a.Material, b.Material, f)
         );
     }
 }

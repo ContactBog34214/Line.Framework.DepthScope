@@ -17,7 +17,7 @@ namespace Line.Framework.DepthScope.Graphics;
 public struct ScopeVertex
 {
     /// <summary>顶点字节数（48）。</summary>
-    public const int SizeInBytes = 48;
+    public const int SizeInBytes = 60;
 
     /// <summary>位置。</summary>
     [FieldOffset(0)]
@@ -31,15 +31,29 @@ public struct ScopeVertex
     [FieldOffset(24)]
     public RgbaFloat Color;
 
-    /// <summary>纹理坐标（当前版本仅透传，着色器不使用）。</summary>
+    /// <summary>纹理坐标。</summary>
     [FieldOffset(40)]
     public Vector2 UV;
 
-    public ScopeVertex(Vector3 position, Vector3 normal, RgbaFloat color, Vector2 uv = default)
+    /// <summary>
+    /// 材质参数：x = Metallic，y = Roughness，z = NormalStrength
+    /// （由合并阶段按材质写入；对象自己产出的本地顶点里是占位值）。
+    /// </summary>
+    [FieldOffset(48)]
+    public Vector3 Material;
+
+    public ScopeVertex(
+        Vector3 position,
+        Vector3 normal,
+        RgbaFloat color,
+        Vector2 uv = default,
+        Vector3 material = default
+    )
     {
         Position = position;
         Normal = normal;
         Color = color;
         UV = uv;
+        Material = material;
     }
 }

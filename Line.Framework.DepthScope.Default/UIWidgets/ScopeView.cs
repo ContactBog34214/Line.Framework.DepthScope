@@ -36,6 +36,10 @@ public sealed class ScopeView : UIContainer
     private ScopeCamera camera;
     private InputManager inputSource;
     private float resolutionScale = 1f;
+    private float renderDistance = 0f;
+    private float renderDistanceFade = 0f;
+    private float lastRenderDistance = float.NaN;
+    private float lastRenderDistanceFade = float.NaN;
     private bool rgss;
     private bool asyncRender = true;
     private bool continuous;
@@ -90,6 +94,47 @@ public sealed class ScopeView : UIContainer
             if (ReferenceEquals(camera, value))
                 return;
             camera = value;
+            dirty = true;
+        }
+    }
+
+    /// <summary>
+    /// 渲染视距（世界单位；&lt;= 0 = 不限制，默认 0）。
+    /// <para>
+    /// 按三角面裁剪：顶点到相机沿相机朝向的深度超过视距时，
+    /// 该三角形会被「深度平面」截断（跨边界的面按交点截断），完全在外的剔除；
+    /// 视距外是否再淡出一条带见 <see cref="RenderDistanceFade"/>。
+    /// </para>
+    /// </summary>
+    public float RenderDistance
+    {
+        get => renderDistance;
+        set
+        {
+            float v = MathF.Max(value, 0f);
+            if (renderDistance == v)
+                return;
+            renderDistance = v;
+            dirty = true;
+        }
+    }
+
+    /// <summary>
+    /// 渲染视距的淡出距离（世界单位；默认 0 = 硬裁）。
+    /// <para>
+    /// 大于 0 时，视距之外再多渲染这么远的一条带：透明度从视距边界的 1 线性淡出到
+    /// 外边界（视距 + 淡出距离）的 0；这部分顶点会走透明混合。
+    /// </para>
+    /// </summary>
+    public float RenderDistanceFade
+    {
+        get => renderDistanceFade;
+        set
+        {
+            float v = MathF.Max(value, 0f);
+            if (renderDistanceFade == v)
+                return;
+            renderDistanceFade = v;
             dirty = true;
         }
     }
@@ -261,6 +306,10 @@ public sealed class ScopeView : UIContainer
             return true;
         if (lastResolutionScale != resolutionScale)
             return true;
+        if (lastRenderDistance != renderDistance)
+            return true;
+        if (lastRenderDistanceFade != renderDistanceFade)
+            return true;
         if (lastScopeVersion != scope.Version)
             return true;
         if (lastCameraVersion != cam.Version)
@@ -290,7 +339,9 @@ public sealed class ScopeView : UIContainer
                 resolutionScale,
                 rgss,
                 scale,
-                Context
+                Context,
+                renderDistance,
+                renderDistanceFade
             )
         )
             return;
@@ -299,6 +350,8 @@ public sealed class ScopeView : UIContainer
         lastCameraVersion = cam.Version;
         lastPixelSize = pixelSize;
         lastResolutionScale = resolutionScale;
+        lastRenderDistance = renderDistance;
+        lastRenderDistanceFade = renderDistanceFade;
         lastViewContext = Context;
         dirty = false;
     }

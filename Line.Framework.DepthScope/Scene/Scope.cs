@@ -61,6 +61,12 @@ public sealed class Scope : ScopeContainer
 
     private DynamicValue<float> ambient = new(0.35f);
 
+    /// <summary>参与着色的最大光源数。</summary>
+    public const int MaxLights = 8;
+
+    // 光源就是树里的 ScopeLight 节点（AddChild 进容器 / Scope），
+    // 合并阶段遍历对象树时顺手收集 —— 这里不再维护单独的光源列表。
+
     private void HandleChanged<T>(T _) => version++;
 
     /// <inheritdoc/>
