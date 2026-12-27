@@ -1787,8 +1787,9 @@ public sealed class ScopeRenderer : IDisposable
         data[37] = sceneH;
         data[38] = 1f / sceneW;
         data[39] = 1f / sceneH;
-        data[40] = vp.M33;
-        data[41] = vp.M43;
+        Matrix4x4d proj = camera.GetProjectionD(renderSize);
+        data[40] = (float)proj.M33;
+        data[41] = (float)proj.M43;
         data[42] = MathF.Max(camera.Far.Value, 1e-3f);
         data[43] = 0f;
         ssrParamBuffer.Update(0, MemoryMarshal.AsBytes(data));
@@ -1906,9 +1907,11 @@ public sealed class ScopeRenderer : IDisposable
         data[37] = sceneH;
         data[38] = 1f / sceneW;
         data[39] = 1f / sceneH;
-        // 从线性 z 反推 NDC z：ndcZ = M33 + M43 / z
-        data[40] = vp.M33;
-        data[41] = vp.M43;
+        // 从线性 z 反推 NDC z：ndcZ = M33 + M43 / z —— 必须用「投影矩阵」的值，
+        // 不能用 VP 的（相机旋转时 VP 的 M33/M43 混进了旋转，重建位置就全错）
+        Matrix4x4d proj = camera.GetProjectionD(renderSize);
+        data[40] = (float)proj.M33;
+        data[41] = (float)proj.M43;
         data[42] = MathF.Max(camera.Far.Value, 1e-3f);
         data[43] = 0f;
         ssaoParamBuffer.Update(0, MemoryMarshal.AsBytes(data));
@@ -2390,7 +2393,7 @@ void main()
     {
         float m0 = clamp(fsin_Material.x, 0.0, 1.0);
         float r0 = clamp(fsin_Material.y, 0.04, 1.0);
-        reflectivity = clamp((1.0 - r0) * mix(0.25, 1.0, m0), 0.0, 1.0);
+        reflectivity = clamp((1.0 - r0) * mix(0.45, 1.0, m0), 0.0, 1.0);
     }
 
     // 线性视图深度（相机相对 z / 远平面）→ 附件 1（SSAO/SSR 用来重建位置）；alpha = 反射率
@@ -2651,7 +2654,7 @@ void main()
     vec4 dcol = texture(_depth, uv);
     float d = DecodeDepth(dcol.rgb);
     float reflectivity = dcol.a;
-    if (d >= 0.9995 || reflectivity <= 0.03)
+    if (d >= 0.9995 || reflectivity <= 0.01)
     {
         fsout_Color = vec4(0.0);
         return;
@@ -2671,17 +2674,20 @@ void main()
     vec3 R = reflect(V, N);    // 反射方向（离开表面）
     vec3 start = p + N * (Params.y * 0.5);
 
-    const int STEPS = 28;
-    float stepScale = Params.x / float(STEPS) * 0.5;
+    const int STEPS = 40;
+    float stepScale = Params.x / float(STEPS) * 0.3;
     float t = 0.0;
+    float prevT = 0.0;
     float hit = 0.0;
     float hitFade = 0.0;
+    vec2 hitUv = vec2(0.0);
     vec3 hitColor = vec3(0.0);
 
     for (int i = 0; i < STEPS; i++)
     {
         // 递增步长：近处细、远处粗
-        t += stepScale * (1.0 + float(i) * 0.4);
+        prevT = t;
+        t += stepScale * (1.0 + float(i) * 0.35);
         vec3 ray = start + R * t;
         if (ray.z >= Proj.z)
             break;
@@ -2699,10 +2705,36 @@ void main()
         {
             hit = 1.0;
             hitFade = 1.0 - (float(i) + 1.0) / float(STEPS);
-            hitColor = texture(_color, suv).rgb;
+            hitUv = suv;
+            // 二分细化：在上一步与这一步之间逼近交点，减少前后景错位/漏检
+            float lo = prevT;
+            float hi = t;
+            for (int k = 0; k < 4; k++)
+            {
+                float mid = (lo + hi) * 0.5;
+                vec3 mray = start + R * mid;
+                vec4 mclip = VP * vec4(mray, 1.0);
+                if (mclip.w <= 0.0)
+                    break;
+                vec2 muv = vec2(mclip.x / mclip.w * 0.5 + 0.5, 0.5 - mclip.y / mclip.w * 0.5);
+                if (muv.x <= 0.0 || muv.x >= 1.0 || muv.y <= 0.0 || muv.y >= 1.0)
+                    break;
+                float msz = SampleLinearZ(muv);
+                if (mray.z - msz > 0.0)
+                {
+                    hi = mid;
+                    hitUv = muv;
+                }
+                else
+                {
+                    lo = mid;
+                }
+            }
             break;
         }
     }
+    if (hit > 0.5)
+        hitColor = texture(_color, hitUv).rgb;
 
     // 菲涅尔（Schlick）：视角越斜反射越强
     float ndv = max(dot(-V, N), 0.0);

@@ -130,8 +130,11 @@ public sealed class ScopeCamera
     /// <summary>只有旋转的相机矩阵（双精度，不含平移）。</summary>
     private Matrix4x4d GetRotationOnlyWorld() => ScopeObject.RotationFromEuler(rotation.Value);
 
-    /// <summary>用给定宽高比构投影矩阵（双精度；深度 0..1，NDC y 向上）。</summary>
-    private Matrix4x4d GetProjectionD(Vector2 viewportSize)
+    /// <summary>
+    /// 投影矩阵（双精度；深度 0..1，NDC y 向上，只含投影不含相机旋转/平移）。
+    /// <para>SSAO / SSR 这类后处理要用 M33 / M43 从线性 z 反推 NDC z。</para>
+    /// </summary>
+    public Matrix4x4d GetProjectionD(Vector2 viewportSize)
     {
         float aspect = viewportSize.Y > 0.001f ? viewportSize.X / viewportSize.Y : 1f;
         float fov = Math.Clamp(fieldOfView.Value, 1f, 179f);
