@@ -2818,9 +2818,17 @@ void main()
     float z = d * Proj.z;
     vec3 p = ReconstructPos(uv, z);
 
-    // 法线（与 SSAO 同法：相邻像素重建位置叉积）
-    vec3 pR = ReconstructPos(uv + vec2(Screen.z, 0.0), SampleLinearZ(uv + vec2(Screen.z, 0.0)));
-    vec3 pD = ReconstructPos(uv + vec2(0.0, Screen.w), SampleLinearZ(uv + vec2(0.0, Screen.w)));
+    // 法线（与 SSAO 同法，且左右/上下取深度更近的一侧避免轮廓处跨到背景）
+    float zL = SampleLinearZ(uv - vec2(Screen.z, 0.0));
+    float zR = SampleLinearZ(uv + vec2(Screen.z, 0.0));
+    float zU = SampleLinearZ(uv - vec2(0.0, Screen.w));
+    float zD = SampleLinearZ(uv + vec2(0.0, Screen.w));
+    vec2 uvX = abs(zR - z) < abs(zL - z) ? uv + vec2(Screen.z, 0.0) : uv - vec2(Screen.z, 0.0);
+    vec2 uvY = abs(zD - z) < abs(zU - z) ? uv + vec2(0.0, Screen.w) : uv - vec2(0.0, Screen.w);
+    float zX = abs(zR - z) < abs(zL - z) ? zR : zL;
+    float zY = abs(zD - z) < abs(zU - z) ? zD : zU;
+    vec3 pR = ReconstructPos(uvX, zX);
+    vec3 pD = ReconstructPos(uvY, zY);
     vec3 N = normalize(cross(pR - p, pD - p));
     if (dot(N, -normalize(p)) < 0.0)
         N = -N;
@@ -2837,6 +2845,7 @@ void main()
     float hitFade = 0.0;
     vec2 hitUv = vec2(0.0);
     vec3 hitColor = vec3(0.0);
+    float prevDiff = -1.0;
 
     for (int i = 0; i < STEPS; i++)
     {
@@ -2856,12 +2865,17 @@ void main()
 
         float sz = SampleLinearZ(suv);
         float diff = ray.z - sz;
-        if (diff > 0.0 && diff < Params.y)
+        // 命中判定：
+        //   1) 穿越：上一步在表面前（diff <= 0）这一步到表后（diff > 0）—— 大步进也不漏
+        //   2) 薄层容差：diff 落在 (0, thickness) 内（起点本就在薄层里）
+        bool crossed = diff > 0.0 && prevDiff <= 0.0;
+        bool inThickness = diff > 0.0 && diff < Params.y;
+        if (crossed || inThickness)
         {
             hit = 1.0;
             hitFade = 1.0 - (float(i) + 1.0) / float(STEPS);
             hitUv = suv;
-            // 二分细化：在上一步与这一步之间逼近交点，减少前后景错位/漏检
+            // 二分细化：在上一步与这一步之间逼近交点
             float lo = prevT;
             float hi = t;
             for (int k = 0; k < 4; k++)
@@ -2887,6 +2901,7 @@ void main()
             }
             break;
         }
+        prevDiff = diff;
     }
     if (hit > 0.5)
         hitColor = texture(_color, hitUv).rgb;
@@ -2951,9 +2966,18 @@ void main()
     float z = d * Proj.z;
     vec3 p = ReconstructPos(uv, z);
 
-    // 法线：用相邻像素重建出的位置求叉积（从深度反推，不需要法线附件）
-    vec3 pR = ReconstructPos(uv + vec2(Screen.z, 0.0), SampleLinearZ(uv + vec2(Screen.z, 0.0)));
-    vec3 pD = ReconstructPos(uv + vec2(0.0, Screen.w), SampleLinearZ(uv + vec2(0.0, Screen.w)));
+    // 法线：相邻像素重建位置叉积。左右/上下各取深度更接近中心的一侧，
+    // 避免轮廓处跨到背景（或别的物体）上导致法线乱掉 → 边角出现黑影
+    float zL = SampleLinearZ(uv - vec2(Screen.z, 0.0));
+    float zR = SampleLinearZ(uv + vec2(Screen.z, 0.0));
+    float zU = SampleLinearZ(uv - vec2(0.0, Screen.w));
+    float zD = SampleLinearZ(uv + vec2(0.0, Screen.w));
+    vec2 uvX = abs(zR - z) < abs(zL - z) ? uv + vec2(Screen.z, 0.0) : uv - vec2(Screen.z, 0.0);
+    vec2 uvY = abs(zD - z) < abs(zU - z) ? uv + vec2(0.0, Screen.w) : uv - vec2(0.0, Screen.w);
+    float zX = abs(zR - z) < abs(zL - z) ? zR : zL;
+    float zY = abs(zD - z) < abs(zU - z) ? zD : zU;
+    vec3 pR = ReconstructPos(uvX, zX);
+    vec3 pD = ReconstructPos(uvY, zY);
     vec3 N = normalize(cross(pR - p, pD - p));
     if (dot(N, -normalize(p)) < 0.0)
         N = -N;
