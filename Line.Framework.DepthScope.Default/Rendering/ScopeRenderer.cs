@@ -38,9 +38,9 @@ public sealed class ScopeRenderer : IDisposable
     /// <summary>
     /// 帧 UBO 大小：mat4 ViewProj(64) + vec4 AmbientInfo(16) + vec4 LightPos[8](128)
     /// + vec4 LightColor[8](128) + mat4 ShadowMatrix(64) + vec4 ShadowParams(16)
-    /// + vec4 DepthInfo(16) = 432。
+    /// + vec4 DepthInfo(16) + mat4 InvViewProj(64) + vec4 ProjInfo(16) + vec4 ScreenInfo(16) = 528。
     /// </summary>
-    private const int FrameUniformBytes = 432;
+    private const int FrameUniformBytes = 528;
 
     /// <summary>SSAO 参数 UBO：mat4 VP(64) + mat4 InvVP(64) + vec4 Params + vec4 Screen + vec4 Proj = 176。</summary>
     private const int SsaoUniformBytes = 176;
@@ -203,7 +203,7 @@ public sealed class ScopeRenderer : IDisposable
     private readonly bool immediateMode;
 
     private readonly ScopeGeometryComposer composer = new();
-    private readonly Dictionary<(ITexture Texture, ITexture Normal, ITexture Shadow), IResourceSet> textureSets = [];
+    private readonly Dictionary<(ITexture Texture, ITexture Normal, ITexture Shadow, ITexture GbufDepth), IResourceSet> textureSets = [];
     private ITexture whiteTexture;
     private ITexture flatNormalTexture;
     private IResourceSet whiteTextureSet;
@@ -214,7 +214,6 @@ public sealed class ScopeRenderer : IDisposable
     private IShader meshFragmentShader;
     private IShader fullscreenVertexShader;
     private IShader fullscreenFragmentShader;
-    private IPipeline opaquePipeline;
     private IPipeline transparentPipeline;
     private IPipeline unpremultiplyPipeline;
     private IDeviceBuffer fullscreenQuadBuffer;
@@ -242,7 +241,23 @@ public sealed class ScopeRenderer : IDisposable
     // ---- 共享场景目标（颜色 + 深度，渲染分辨率）----
     // 只有 3D pass 与还原 pass 用它，提交结束就没人再读；所有槽位共用一份。
     // 槽位只各自保留「直通 alpha 结果」（要给主 UI 采样、要跨帧存活）。
-    private IRenderTarget sceneTarget;
+    // ---- 延迟渲染：G-Buffer 目标 + 最终颜色目标 ----
+    private IRenderTarget gbufTarget;   // [0] albedo+metallic, [1] normal+roughness, [2] 线性深度+反射率, 带硬件深度
+    private IRenderTarget litTarget;    // 最终颜色（延迟光照输出 + 透明混合）
+    private IResourceLayout gbufSampleLayout;
+    private IResourceLayout lightSampleLayout;
+    private IShader forwardFragmentShader;   // 透明物体的 forward 着色器（原 MeshFragmentCode）
+    private IShader gbufferFragmentShader;
+    private IShader deferredLightFragmentShader;
+    private IPipeline gbufferPipeline;
+    private IPipeline lightingPipeline;
+    private readonly Dictionary<(ITexture, ITexture), IResourceSet> gbufTextureSets = [];
+    private IResourceSet gbufFallbackSet;
+    private IResourceSet lightingSet;
+    private ITexture lightingShadowTex;
+    private ITexture lightingAlbedoTex;
+    private ITexture lightingNormalTex;
+    private ITexture lightingDepthTex;
     private IResourceSet sceneBloomSampleSet; // 场景纹理 + Bloom 内部采样布局
     private IResourceSet resolveSceneSet; // (场景, Bloom, SSAO) 三采样器，还原 pass 用
     private ITexture resolveSceneBloomTex;
@@ -328,6 +343,12 @@ public sealed class ScopeRenderer : IDisposable
                         Kind = ResourceKind.TextureSampler,
                         Stages = ShaderStage.Fragment,
                     },
+                    new()
+                    {
+                        Name = "GbufDepth",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
                 ],
             }
         );
@@ -383,6 +404,60 @@ public sealed class ScopeRenderer : IDisposable
                 AddressV = SamplerAddressMode.Clamp,
                 AddressW = SamplerAddressMode.Clamp,
                 MaxLod = 0,
+            }
+        );
+
+        gbufSampleLayout = factory.CreateResourceLayout(
+            new ResourceLayoutCreateInfo
+            {
+                Elements =
+                [
+                    new()
+                    {
+                        Name = "Texture",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "NormalTexture",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                ],
+            }
+        );
+
+        lightSampleLayout = factory.CreateResourceLayout(
+            new ResourceLayoutCreateInfo
+            {
+                Elements =
+                [
+                    new()
+                    {
+                        Name = "Albedo",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "Normal",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "Depth",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "ShadowMap",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                ],
             }
         );
 
@@ -616,14 +691,26 @@ public sealed class ScopeRenderer : IDisposable
             if (composer.HasShadowMap && hasGeometry && shadowPipeline != null)
                 RecordShadowPass(slot);
 
-            // 1) 3D pass → 场景目标（颜色 + 线性深度打包 + 深度附件），视口 = 渲染分辨率
-            commandList.SetRenderTarget(sceneTarget);
+            // 1) GBuffer pass（不透明几何）→ G-Buffer 3 张附件 + 硬件深度
+            commandList.SetRenderTarget(gbufTarget);
             commandList.ClearColorTarget(0, new RgbaFloat(0f, 0f, 0f, 0f));
-            commandList.ClearColorTarget(1, new RgbaFloat(1f, 1f, 1f, 1f));
+            commandList.ClearColorTarget(1, new RgbaFloat(0.5f, 0.5f, 1f, 0f));
+            commandList.ClearColorTarget(2, new RgbaFloat(1f, 1f, 1f, 0f));
             commandList.ClearDepthTarget(1f);
+            DrawBatches(slot, gbufferPipeline, composer.OpaqueBatches, renderSize, gbuffer: true);
 
-            // 按批次画：同材质/同贴图的连续顶点合在一次 Draw，贴图用 set = 1 绑定
-            DrawBatches(slot, opaquePipeline, composer.OpaqueBatches, renderSize);
+            // 1.1) 延迟光照 pass：全屏读 G-Buffer + 光源/阴影 → 写最终颜色
+            commandList.SetRenderTarget(litTarget);
+            commandList.ClearColorTarget(0, new RgbaFloat(0f, 0f, 0f, 0f));
+            commandList.SetPipeline(lightingPipeline);
+            commandList.SetViewport(0f, 0f, renderSize.X, renderSize.Y);
+            commandList.SetGraphicsResourceSet(0, GetLightingSet());
+            commandList.SetGraphicsResourceSet(1, slot.FrameSet);
+            commandList.SetVertexBuffer(0, fullscreenQuadBuffer);
+            commandList.Draw(6, 1, 0, 0);
+
+            // 1.2) 透明 forward pass：混合进 litTarget（着色器里手动对比 G-Buffer 线性深度做遮挡）
+            commandList.SetRenderTarget(litTarget);
             DrawBatches(slot, transparentPipeline, composer.TransparentBatches, renderSize);
 
             // 1.5) Bloom：提取高亮（1/4 分辨率）→ 横向模糊 → 纵向模糊，结果在 bloomTargetA
@@ -753,17 +840,24 @@ public sealed class ScopeRenderer : IDisposable
     #region 批次绘制
 
     /// <summary>按批次绘制一段顶点：每批换一次贴图（set = 1），同贴图连续批次复用绑定。</summary>
-    private void DrawBatches(Slot slot, IPipeline pipeline, IReadOnlyList<ScopeBatch> batches, Vector2 renderSize)
+    private void DrawBatches(
+        Slot slot,
+        IPipeline pipeline,
+        IReadOnlyList<ScopeBatch> batches,
+        Vector2 renderSize,
+        bool gbuffer = false
+    )
     {
         ITexture currentShadowTex = shadowTarget != null && composer.HasShadowMap
             ? shadowTarget.ColorTextures[0]
             : whiteTexture;
+        ITexture gbufDepthTex = gbufTarget.ColorTextures[2];
         if (batches.Count == 0)
             return;
 
         commandList.SetPipeline(pipeline);
         commandList.SetViewport(0f, 0f, renderSize.X, renderSize.Y);
-        // set 1 = 帧 UBO；set 0 = 贴图 + 法线贴图 + 阴影贴图（同一布局里顺序绑定 0/1/2）
+        // set 1 = 帧 UBO；set 0 = 贴图布局（GBuffer 2 采样器 / forward 4 采样器）
         commandList.SetGraphicsResourceSet(1, slot.FrameSet);
         commandList.SetVertexBuffer(0, slot.VertexBuffer);
 
@@ -775,7 +869,9 @@ public sealed class ScopeRenderer : IDisposable
             if (count <= 0)
                 continue;
 
-            var set = GetTextureSet(b.Texture, b.NormalTexture, currentShadowTex);
+            var set = gbuffer
+                ? GetGbufTextureSet(b.Texture, b.NormalTexture)
+                : GetTextureSet(b.Texture, b.NormalTexture, currentShadowTex, gbufDepthTex);
             if (!ReferenceEquals(set, current))
             {
                 commandList.SetGraphicsResourceSet(0, set);
@@ -786,20 +882,93 @@ public sealed class ScopeRenderer : IDisposable
         }
     }
 
+    /// <summary>GBuffer pass 的（贴图, 法线贴图）资源集（2 采样器）。</summary>
+    private IResourceSet GetGbufTextureSet(ITexture texture, ITexture normalTexture)
+    {
+        var tex = texture ?? whiteTexture;
+        var nrm = normalTexture ?? flatNormalTexture;
+        if (ReferenceEquals(tex, whiteTexture) && ReferenceEquals(nrm, flatNormalTexture))
+            return gbufFallbackSet;
+
+        var key = (tex, nrm);
+        if (gbufTextureSets.TryGetValue(key, out var set))
+            return set;
+
+        set = device.ResourceFactory.CreateResourceSet(
+            new ResourceSetCreateInfo
+            {
+                Layout = gbufSampleLayout,
+                Bindings =
+                [
+                    ResourceBinding.FromTextureSampler(tex),
+                    ResourceBinding.FromTextureSampler(nrm),
+                ],
+            }
+        );
+        gbufTextureSets[key] = set;
+        return set;
+    }
+
+    /// <summary>延迟光照 pass 的资源集：(albedo, normal, depth, shadow)。</summary>
+    private IResourceSet GetLightingSet()
+    {
+        var shadowTex = shadowTarget != null && composer.HasShadowMap
+            ? shadowTarget.ColorTextures[0]
+            : whiteTexture;
+        ITexture albedoTex = gbufTarget.ColorTextures[0];
+        ITexture normalTex = gbufTarget.ColorTextures[1];
+        ITexture depthTex = gbufTarget.ColorTextures[2];
+        if (
+            lightingSet != null
+            && ReferenceEquals(lightingShadowTex, shadowTex)
+            && ReferenceEquals(lightingAlbedoTex, albedoTex)
+            && ReferenceEquals(lightingNormalTex, normalTex)
+            && ReferenceEquals(lightingDepthTex, depthTex)
+        )
+            return lightingSet;
+
+        Release(lightingSet);
+        lightingSet = device.ResourceFactory.CreateResourceSet(
+            new ResourceSetCreateInfo
+            {
+                Layout = lightSampleLayout,
+                Bindings =
+                [
+                    ResourceBinding.FromTextureSampler(albedoTex),
+                    ResourceBinding.FromTextureSampler(normalTex),
+                    ResourceBinding.FromTextureSampler(depthTex, shadowSampler),
+                    ResourceBinding.FromTextureSampler(shadowTex, shadowSampler),
+                ],
+            }
+        );
+        lightingShadowTex = shadowTex;
+        lightingAlbedoTex = albedoTex;
+        lightingNormalTex = normalTex;
+        lightingDepthTex = depthTex;
+        return lightingSet;
+    }
+
     /// <summary>按（贴图, 法线贴图, 阴影贴图）取并缓存资源集；null 用 1x1 白 / 平坦法线纹理兜底。</summary>
-    private IResourceSet GetTextureSet(ITexture texture, ITexture normalTexture, ITexture shadowTexture)
+    private IResourceSet GetTextureSet(
+        ITexture texture,
+        ITexture normalTexture,
+        ITexture shadowTexture,
+        ITexture gbufDepthTexture
+    )
     {
         var tex = texture ?? whiteTexture;
         var nrm = normalTexture ?? flatNormalTexture;
         var shadow = shadowTexture ?? whiteTexture;
+        var gdepth = gbufDepthTexture ?? whiteTexture;
         if (
             ReferenceEquals(tex, whiteTexture)
             && ReferenceEquals(nrm, flatNormalTexture)
             && ReferenceEquals(shadow, whiteTexture)
+            && ReferenceEquals(gdepth, whiteTexture)
         )
             return whiteTextureSet;
 
-        var key = (tex, nrm, shadow);
+        var key = (tex, nrm, shadow, gdepth);
         if (textureSets.TryGetValue(key, out var set))
             return set;
 
@@ -812,6 +981,7 @@ public sealed class ScopeRenderer : IDisposable
                     ResourceBinding.FromTextureSampler(tex),
                     ResourceBinding.FromTextureSampler(nrm),
                     ResourceBinding.FromTextureSampler(shadow, shadowSampler),
+                    ResourceBinding.FromTextureSampler(gdepth, shadowSampler),
                 ],
             }
         );
@@ -902,21 +1072,35 @@ public sealed class ScopeRenderer : IDisposable
             ? PixelFormat.D32FloatS8UInt
             : PixelFormat.D24UNormS8UInt;
 
-        // 两个颜色附件：0 = 颜色，1 = 线性视图深度（24 位打包，供 SSAO 重建位置）
-        sceneTarget = factory.CreateRenderTarget(
+        // G-Buffer：[0] albedo+metallic，[1] normal+roughness，[2] 线性深度+反射率；带硬件深度（不透明遮挡）
+        gbufTarget = factory.CreateRenderTarget(
             new RenderTargetCreateInfo
             {
                 Width = sceneW,
                 Height = sceneH,
-                ColorFormats = [PixelFormat.R8G8B8A8UNorm, PixelFormat.R8G8B8A8UNorm],
+                ColorFormats =
+                [
+                    PixelFormat.R8G8B8A8UNorm,
+                    PixelFormat.R8G8B8A8UNorm,
+                    PixelFormat.R8G8B8A8UNorm,
+                ],
                 DepthFormat = depthFormat,
+            }
+        );
+        // 最终颜色目标（延迟光照写它，透明 forward 混合上来；无深度附件，透明靠 shader 手动深度遮挡）
+        litTarget = factory.CreateRenderTarget(
+            new RenderTargetCreateInfo
+            {
+                Width = sceneW,
+                Height = sceneH,
+                ColorFormats = [PixelFormat.R8G8B8A8UNorm],
             }
         );
         sceneBloomSampleSet = factory.CreateResourceSet(
             new ResourceSetCreateInfo
             {
                 Layout = bloomSampleLayout,
-                Bindings = [ResourceBinding.FromTextureSampler(sceneTarget.ColorTextures[0])],
+                Bindings = [ResourceBinding.FromTextureSampler(litTarget.ColorTextures[0])],
             }
         );
     }
@@ -983,7 +1167,7 @@ public sealed class ScopeRenderer : IDisposable
 
     private void EnsurePipelines(Slot template)
     {
-        if (opaquePipeline != null)
+        if (gbufferPipeline != null)
             return;
 
         var factory = device.ResourceFactory;
@@ -1014,6 +1198,12 @@ public sealed class ScopeRenderer : IDisposable
                     },
                     new()
                     {
+                        Name = "GbufDepth",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
                         Name = "Frame",
                         Kind = ResourceKind.UniformBuffer,
                         Stages = ShaderStage.Vertex | ShaderStage.Fragment,
@@ -1031,13 +1221,101 @@ public sealed class ScopeRenderer : IDisposable
                 ResourceLayout = meshShaderHintLayout,
             }
         );
-        meshFragmentShader = factory.CreateShader(
+        forwardFragmentShader = factory.CreateShader(
             new ShaderCreateInfo
             {
                 Stage = ShaderStage.Fragment,
-                Bytes = Encoding.UTF8.GetBytes(MeshFragmentCode),
+                Bytes = Encoding.UTF8.GetBytes(ForwardFragmentCode),
                 EntryPoint = "main",
                 ResourceLayout = meshShaderHintLayout,
+            }
+        );
+
+        // GBuffer 着色器：2 采样器（贴图/法线贴图）+ Frame UBO（片元用 DepthInfo）=> 写 3 张 G-Buffer
+        var gbufHintLayout = factory.CreateResourceLayout(
+            new ResourceLayoutCreateInfo
+            {
+                Elements =
+                [
+                    new()
+                    {
+                        Name = "Texture",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "NormalTexture",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "Frame",
+                        Kind = ResourceKind.UniformBuffer,
+                        Stages = ShaderStage.Fragment,
+                        SizeInBytes = FrameUniformBytes,
+                    },
+                ],
+            }
+        );
+        gbufferFragmentShader = factory.CreateShader(
+            new ShaderCreateInfo
+            {
+                Stage = ShaderStage.Fragment,
+                Bytes = Encoding.UTF8.GetBytes(GbufferFragmentCode),
+                EntryPoint = "main",
+                ResourceLayout = gbufHintLayout,
+            }
+        );
+
+        // 延迟光照着色器：4 采样器（albedo/normal/depth/shadow）+ Frame UBO（含 InvViewProj 等）
+        var lightHintLayout = factory.CreateResourceLayout(
+            new ResourceLayoutCreateInfo
+            {
+                Elements =
+                [
+                    new()
+                    {
+                        Name = "Albedo",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "Normal",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "Depth",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "ShadowMap",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "Frame",
+                        Kind = ResourceKind.UniformBuffer,
+                        Stages = ShaderStage.Fragment,
+                        SizeInBytes = FrameUniformBytes,
+                    },
+                ],
+            }
+        );
+        deferredLightFragmentShader = factory.CreateShader(
+            new ShaderCreateInfo
+            {
+                Stage = ShaderStage.Fragment,
+                Bytes = Encoding.UTF8.GetBytes(DeferredLightFragmentCode),
+                EntryPoint = "main",
+                ResourceLayout = lightHintLayout,
             }
         );
         fullscreenVertexShader = factory.CreateShader(
@@ -1156,7 +1434,6 @@ public sealed class ScopeRenderer : IDisposable
                     DestinationAlphaFactor = BlendFactor.InverseSourceAlpha,
                     AlphaFunction = BlendOperation.Add,
                 },
-                new BlendAttachmentDescription { BlendEnabled = false },
             ],
         };
 
@@ -1171,33 +1448,72 @@ public sealed class ScopeRenderer : IDisposable
             ScissorTestEnabled = true,
         };
 
-        GraphicsDescription MeshDescription(BlendStateDescription blend, DepthStencilStateDescription depth) =>
-            new()
-            {
-                RasterizerState = rasterizer,
-                PrimitiveTopology = PrimitiveTopology.TriangleList,
-                ShaderSet = new()
-                {
-                    VertexLayouts = [meshVertexLayout],
-                    Shaders = [meshVertexShader, meshFragmentShader],
-                },
-                Outputs = sceneTarget.OutputFormat,
-                BlendState = blend,
-                DepthStencilState = depth,
-            };
-
-        opaquePipeline = factory.CreatePipeline(
+        // GBuffer pass（不透明）：写 3 张 G-Buffer，深度测试+写入
+        gbufferPipeline = factory.CreatePipeline(
             new PipelineCreateInfo
             {
-                Mode = MeshDescription(BlendStateDescription.SingleDisabled, depthOpaque),
-                ResourceLayouts = [sampleLayout, frameLayout],
+                Mode = new GraphicsDescription
+                {
+                    RasterizerState = rasterizer,
+                    PrimitiveTopology = PrimitiveTopology.TriangleList,
+                    ShaderSet = new()
+                    {
+                        VertexLayouts = [meshVertexLayout],
+                        Shaders = [meshVertexShader, gbufferFragmentShader],
+                    },
+                    Outputs = gbufTarget.OutputFormat,
+                    BlendState = BlendStateDescription.SingleDisabled,
+                    DepthStencilState = depthOpaque,
+                },
+                ResourceLayouts = [gbufSampleLayout, frameLayout],
             }
         );
 
+        // 延迟光照 pass：全屏，输出最终颜色（无深度）
+        lightingPipeline = factory.CreatePipeline(
+            new PipelineCreateInfo
+            {
+                Mode = new GraphicsDescription
+                {
+                    RasterizerState = new RasterizerStateDescription
+                    {
+                        CullMode = FaceCullMode.None,
+                        FillMode = PolygonFillMode.Solid,
+                        FrontFace = FrontFace.CounterClockwise,
+                        DepthClipEnabled = false,
+                        ScissorTestEnabled = true,
+                    },
+                    PrimitiveTopology = PrimitiveTopology.TriangleList,
+                    ShaderSet = new()
+                    {
+                        VertexLayouts = [fullscreenLayout],
+                        Shaders = [fullscreenVertexShader, deferredLightFragmentShader],
+                    },
+                    Outputs = litTarget.OutputFormat,
+                    BlendState = BlendStateDescription.SingleDisabled,
+                    DepthStencilState = DepthStencilStateDescription.Disabled,
+                },
+                ResourceLayouts = [lightSampleLayout, frameLayout],
+            }
+        );
+
+        // 透明 forward pass：混合进 litTarget（无深度附件，着色器里手动对比 G-Buffer 深度）
         transparentPipeline = factory.CreatePipeline(
             new PipelineCreateInfo
             {
-                Mode = MeshDescription(premultipliedBlend, depthTransparent),
+                Mode = new GraphicsDescription
+                {
+                    RasterizerState = rasterizer,
+                    PrimitiveTopology = PrimitiveTopology.TriangleList,
+                    ShaderSet = new()
+                    {
+                        VertexLayouts = [meshVertexLayout],
+                        Shaders = [meshVertexShader, forwardFragmentShader],
+                    },
+                    Outputs = litTarget.OutputFormat,
+                    BlendState = premultipliedBlend,
+                    DepthStencilState = DepthStencilStateDescription.Disabled,
+                },
                 ResourceLayouts = [sampleLayout, frameLayout],
             }
         );
@@ -1239,6 +1555,19 @@ public sealed class ScopeRenderer : IDisposable
                     ResourceBinding.FromTextureSampler(whiteTexture),
                     ResourceBinding.FromTextureSampler(flatNormalTexture),
                     ResourceBinding.FromTextureSampler(whiteTexture, shadowSampler),
+                    ResourceBinding.FromTextureSampler(whiteTexture, shadowSampler),
+                ],
+            }
+        );
+
+        gbufFallbackSet = factory.CreateResourceSet(
+            new ResourceSetCreateInfo
+            {
+                Layout = gbufSampleLayout,
+                Bindings =
+                [
+                    ResourceBinding.FromTextureSampler(whiteTexture),
+                    ResourceBinding.FromTextureSampler(flatNormalTexture),
                 ],
             }
         );
@@ -1606,10 +1935,28 @@ public sealed class ScopeRenderer : IDisposable
         }
 
         // 深度附件用的远裁剪面（线性深度归一化除数）；DepthInfo.y = 阴影法线偏移（世界单位）
-        data[104] = MathF.Max(camera.Far.Value, 1e-3f);
+        float farClip = MathF.Max(camera.Far.Value, 1e-3f);
+        data[104] = farClip;
         data[105] = ShadowNormalBias;
         data[106] = 0f;
         data[107] = 0f;
+
+        // 延迟光照用：InvViewProj（108..123）、ProjInfo(M33,M43,far,0)（124..127）、
+        // ScreenInfo(w,h,1/w,1/h)（128..131）
+        Matrix4x4.Invert(vp, out Matrix4x4 invVp);
+        var invFloats = MemoryMarshal.Cast<Matrix4x4, float>(
+            MemoryMarshal.CreateSpan(ref invVp, 1)
+        );
+        invFloats.CopyTo(data[108..124]);
+        Matrix4x4d proj = camera.GetProjectionD(new Vector2(viewW, viewH));
+        data[124] = (float)proj.M33;
+        data[125] = (float)proj.M43;
+        data[126] = farClip;
+        data[127] = 0f;
+        data[128] = viewW;
+        data[129] = viewH;
+        data[130] = 1f / MathF.Max(viewW, 1f);
+        data[131] = 1f / MathF.Max(viewH, 1f);
 
         slot.FrameBuffer.Update(0, MemoryMarshal.AsBytes(data));
     }
@@ -1700,7 +2047,7 @@ public sealed class ScopeRenderer : IDisposable
                 Layout = resolveSampleLayout,
                 Bindings =
                 [
-                    ResourceBinding.FromTextureSampler(sceneTarget.ColorTextures[0]),
+                    ResourceBinding.FromTextureSampler(litTarget.ColorTextures[0]),
                     ResourceBinding.FromTextureSampler(bloomTex),
                     ResourceBinding.FromTextureSampler(aoTex),
                     ResourceBinding.FromTextureSampler(ssrTex),
@@ -1862,7 +2209,7 @@ public sealed class ScopeRenderer : IDisposable
     /// <summary>SSR 采样集：场景线性深度附件（最近邻）+ 场景颜色（线性采样）。</summary>
     private IResourceSet GetSsrSampleSet()
     {
-        ITexture depthTex = sceneTarget.ColorTextures[1];
+        ITexture depthTex = gbufTarget.ColorTextures[2];
         if (ssrSampleSet != null && ReferenceEquals(ssrSampleDepthTex, depthTex))
             return ssrSampleSet;
 
@@ -1874,7 +2221,7 @@ public sealed class ScopeRenderer : IDisposable
                 Bindings =
                 [
                     ResourceBinding.FromTextureSampler(depthTex, shadowSampler),
-                    ResourceBinding.FromTextureSampler(sceneTarget.ColorTextures[0]),
+                    ResourceBinding.FromTextureSampler(litTarget.ColorTextures[0]),
                 ],
             }
         );
@@ -1989,7 +2336,7 @@ public sealed class ScopeRenderer : IDisposable
     /// <summary>SSAO 采样集：场景的线性深度附件（最近邻采样，打包字节不能插值）。</summary>
     private IResourceSet GetSsaoDepthSet()
     {
-        ITexture depthTex = sceneTarget.ColorTextures[1];
+        ITexture depthTex = gbufTarget.ColorTextures[2];
         if (ssaoDepthSet != null && ReferenceEquals(ssaoDepthTex, depthTex))
             return ssaoDepthSet;
 
@@ -2263,11 +2610,24 @@ public sealed class ScopeRenderer : IDisposable
 
         Release(sceneBloomSampleSet);
         Release(resolveSceneSet);
+        Release(lightingSet);
+        Release(gbufFallbackSet);
+        foreach (var set in gbufTextureSets.Values)
+            Release(set);
+        gbufTextureSets.Clear();
         sceneBloomSampleSet = null;
         resolveSceneSet = null;
         resolveSceneBloomTex = null;
-        Release(sceneTarget);
-        sceneTarget = null;
+        lightingSet = null;
+        lightingShadowTex = null;
+        lightingAlbedoTex = null;
+        lightingNormalTex = null;
+        lightingDepthTex = null;
+        gbufFallbackSet = null;
+        Release(gbufTarget);
+        Release(litTarget);
+        gbufTarget = null;
+        litTarget = null;
         sceneWidth = 0;
         sceneHeight = 0;
 
@@ -2400,12 +2760,17 @@ public sealed class ScopeRenderer : IDisposable
         Release(commandList);
         Release(unpremultiplyPipeline);
         Release(transparentPipeline);
-        Release(opaquePipeline);
+        Release(lightingPipeline);
+        Release(gbufferPipeline);
         Release(fullscreenFragmentShader);
         Release(fullscreenVertexShader);
-        Release(meshFragmentShader);
+        Release(forwardFragmentShader);
+        Release(gbufferFragmentShader);
+        Release(deferredLightFragmentShader);
         Release(meshVertexShader);
         Release(sampleLayout);
+        Release(gbufSampleLayout);
+        Release(lightSampleLayout);
         Release(resolveSampleLayout);
         Release(shadowSampler);
         Release(bloomParamsLayout);
@@ -2420,16 +2785,248 @@ public sealed class ScopeRenderer : IDisposable
         commandList = null;
         unpremultiplyPipeline = null;
         transparentPipeline = null;
-        opaquePipeline = null;
+        lightingPipeline = null;
+        gbufferPipeline = null;
         fullscreenFragmentShader = null;
         fullscreenVertexShader = null;
-        meshFragmentShader = null;
+        forwardFragmentShader = null;
+        gbufferFragmentShader = null;
+        deferredLightFragmentShader = null;
         meshVertexShader = null;
     }
 
     #endregion
 
     #region 着色器
+
+    private const string GbufferFragmentCode =
+        @"
+#version 450
+layout(location = 0) in vec4 fsin_Color;
+layout(location = 1) in vec3 fsin_Normal;
+layout(location = 2) in vec2 fsin_UV;
+layout(location = 3) in vec3 fsin_Pos;
+layout(location = 4) in vec3 fsin_Material;
+
+layout(location = 0) out vec4 fsout_Albedo;   // rgb = 反照率, a = 金属度
+layout(location = 1) out vec4 fsout_Normal;   // rgb = 世界法线(0..1 编码), a = 粗糙度(0 = Unlit)
+layout(location = 2) out vec4 fsout_Depth;    // rgb = 打包线性深度, a = 反射率
+
+layout(set = 0, binding = 0) uniform sampler2D _texture;
+layout(set = 0, binding = 1) uniform sampler2D _normalTexture;
+
+layout(set = 1, binding = 0, std140) uniform Frame
+{
+    mat4 ViewProj;
+    vec4 AmbientInfo;
+    vec4 LightPos[8];
+    vec4 LightColor[8];
+    mat4 ShadowMatrix;
+    vec4 ShadowParams;
+    vec4 DepthInfo;
+};
+
+vec3 PackDepth01(float d)
+{
+    float v = floor(clamp(d, 0.0, 1.0) * 16777215.0 + 0.5);
+    float r = floor(v / 65536.0);
+    v -= r * 65536.0;
+    float g = floor(v / 256.0);
+    float b = v - g * 256.0;
+    return vec3(r / 255.0, g / 255.0, b / 255.0);
+}
+
+void main()
+{
+    vec4 tex = texture(_texture, fsin_UV);
+    vec3 base = fsin_Color.rgb * tex.rgb;
+    float nLen = length(fsin_Normal);
+
+    // Unlit（法线长度为 0）：粗糙度通道写 0 当哨兵
+    if (nLen <= 1e-4)
+    {
+        fsout_Albedo = vec4(base, 0.0);
+        fsout_Normal = vec4(0.5, 0.5, 1.0, 0.0);
+        fsout_Depth = vec4(PackDepth01(fsin_Pos.z / max(DepthInfo.x, 1e-3)), 0.0);
+        return;
+    }
+
+    vec3 N = fsin_Normal / nLen;
+    float metallic = clamp(fsin_Material.x, 0.0, 1.0);
+    float roughness = clamp(fsin_Material.y, 0.04, 1.0);
+    float normalStrength = fsin_Material.z;
+
+    // 法线贴图：切线基用屏幕导数算（不需要顶点切线）
+    vec3 nm = texture(_normalTexture, fsin_UV).xyz * 2.0 - 1.0;
+    nm.xy *= normalStrength;
+    vec3 dp1 = dFdx(fsin_Pos);
+    vec3 dp2 = dFdy(fsin_Pos);
+    vec2 duv1 = dFdx(fsin_UV);
+    vec2 duv2 = dFdy(fsin_UV);
+    vec3 dp2perp = cross(dp2, N);
+    vec3 dp1perp = cross(N, dp1);
+    vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+    vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+    float tb = max(dot(T, T), dot(B, B));
+    if (tb > 1e-12)
+    {
+        float invmax = inversesqrt(tb);
+        mat3 TBN = mat3(T * invmax, B * invmax, N);
+        N = normalize(TBN * vec3(nm.xy, max(nm.z, 0.0)));
+    }
+
+    fsout_Albedo = vec4(base, metallic);
+    fsout_Normal = vec4(N * 0.5 + 0.5, roughness);
+    float reflectivity = clamp((1.0 - roughness) * mix(0.45, 1.0, metallic), 0.0, 1.0);
+    fsout_Depth = vec4(PackDepth01(fsin_Pos.z / max(DepthInfo.x, 1e-3)), reflectivity);
+}";
+
+    private const string DeferredLightFragmentCode =
+        @"
+#version 450
+layout(location = 0) in vec2 fsin_UV;
+layout(location = 0) out vec4 fsout_Color;
+
+layout(set = 0, binding = 0) uniform sampler2D _albedo;
+layout(set = 0, binding = 1) uniform sampler2D _normal;
+layout(set = 0, binding = 2) uniform sampler2D _depth;
+layout(set = 0, binding = 3) uniform sampler2D _shadowMap;
+
+layout(set = 1, binding = 0, std140) uniform Frame
+{
+    mat4 ViewProj;
+    vec4 AmbientInfo;
+    vec4 LightPos[8];
+    vec4 LightColor[8];
+    mat4 ShadowMatrix;
+    vec4 ShadowParams;
+    vec4 DepthInfo;
+    mat4 InvViewProj;
+    vec4 ProjInfo;   // x = M33, y = M43, z = 远平面
+    vec4 ScreenInfo;
+};
+
+float DecodeDepth(vec3 c)
+{
+    vec3 b = floor(c * 255.0 + 0.5);
+    return (b.r * 65536.0 + b.g * 256.0 + b.b) / 16777215.0;
+}
+
+float SampleShadow(vec3 shadowPos)
+{
+    vec2 uv = vec2(shadowPos.x * 0.5 + 0.5, 0.5 - shadowPos.y * 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)
+        return 1.0;
+    float cur = shadowPos.z - ShadowParams.y;
+    float texel = ShadowParams.w;
+    float sum = 0.0;
+    for (int dy = -1; dy <= 1; dy++)
+    {
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            float stored = DecodeDepth(
+                texture(_shadowMap, uv + vec2(float(dx), float(dy)) * texel).rgb
+            );
+            sum += cur <= stored ? 1.0 : 0.0;
+        }
+    }
+    return sum / 9.0;
+}
+
+const float PI = 3.14159265359;
+
+void main()
+{
+    float d = DecodeDepth(texture(_depth, fsin_UV).rgb);
+    if (d >= 0.9995)
+    {
+        // 背景：透明黑
+        fsout_Color = vec4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float z = d * ProjInfo.z;
+    float ndcZ = ProjInfo.x + ProjInfo.y / max(z, 1e-4);
+    vec4 clip = vec4(fsin_UV.x * 2.0 - 1.0, 1.0 - fsin_UV.y * 2.0, ndcZ, 1.0);
+    vec4 pp = InvViewProj * clip;
+    vec3 pos = pp.xyz / max(pp.w, 1e-6);
+
+    vec4 alb = texture(_albedo, fsin_UV);
+    vec3 base = alb.rgb;
+    float metallic = clamp(alb.a, 0.0, 1.0);
+
+    vec4 nr = texture(_normal, fsin_UV);
+    float roughness = nr.a;
+    if (roughness < 0.02)
+    {
+        // Unlit（粗糙度哨兵 0）：原色输出
+        fsout_Color = vec4(clamp(base, 0.0, 1.0), 1.0);
+        return;
+    }
+    roughness = clamp(roughness, 0.04, 1.0);
+    vec3 N = normalize(nr.rgb * 2.0 - 1.0);
+
+    vec3 V = normalize(-pos);
+    float ndv = max(dot(N, V), 1e-4);
+    vec3 F0 = mix(vec3(0.04), base, metallic);
+    float alpha = roughness * roughness;
+    float a2 = alpha * alpha;
+    float k = (roughness + 1.0);
+    k = k * k / 8.0;
+
+    vec3 color = AmbientInfo.x * base * (1.0 - 0.5 * metallic);
+
+    int count = int(AmbientInfo.y + 0.5);
+    for (int i = 0; i < count; i++)
+    {
+        vec4 lp = LightPos[i];
+        vec4 lc = LightColor[i];
+        vec3 L;
+        float att = 1.0;
+        if (lp.w < 0.5)
+        {
+            L = normalize(lp.xyz);
+        }
+        else
+        {
+            vec3 dlt = lp.xyz - pos;
+            float dist = length(dlt);
+            L = dlt / max(dist, 1e-4);
+            float r = max(lc.w, 1e-3);
+            float ratio = dist / r;
+            float t = clamp(1.0 - pow(ratio, 4.0), 0.0, 1.0);
+            att = t * t / (1.0 + 16.0 * ratio * ratio);
+        }
+
+        float ndl = max(dot(N, L), 0.0);
+        if (ndl <= 0.0 || att <= 0.0)
+            continue;
+
+        vec3 H = normalize(V + L);
+        float ndh = max(dot(N, H), 0.0);
+        float vdh = max(dot(V, H), 0.0);
+
+        float dd = ndh * ndh * (a2 - 1.0) + 1.0;
+        float D = a2 / (PI * dd * dd);
+        float G = (ndl / (ndl * (1.0 - k) + k)) * (ndv / (ndv * (1.0 - k) + k));
+        vec3 F = F0 + (1.0 - F0) * pow(1.0 - vdh, 5.0);
+
+        vec3 spec = D * G * F / (4.0 * ndl * ndv + 1e-4);
+        vec3 diff = (1.0 - F) * (1.0 - metallic) * base / PI;
+
+        float shadow = 1.0;
+        if (ShadowParams.x > 0.5 && i == int(ShadowParams.z + 0.5))
+        {
+            vec3 spPos = pos + N * DepthInfo.y;
+            vec4 sp = ShadowMatrix * vec4(spPos, 1.0);
+            shadow = SampleShadow(sp.xyz);
+        }
+
+        color += (diff + spec) * lc.rgb * att * ndl * PI * shadow;
+    }
+
+    fsout_Color = vec4(clamp(color, 0.0, 1.0), 1.0);
+}";
 
     private const string MeshVertexCode =
         @"
@@ -2469,7 +3066,7 @@ void main()
     fsin_Material = Material;
 }";
 
-    private const string MeshFragmentCode =
+    private const string ForwardFragmentCode =
         @"
 #version 450
 layout(location = 0) in vec4 fsin_Color;
@@ -2479,12 +3076,12 @@ layout(location = 3) in vec3 fsin_Pos;
 layout(location = 4) in vec3 fsin_Material;
 
 layout(location = 0) out vec4 fsout_Color;
-layout(location = 1) out vec4 fsout_DepthLinear;
 
-// set = 0：贴图 + 法线贴图（没贴图时绑 1x1 白纹理 / 平坦法线纹理）
+// set = 0：贴图 + 法线贴图 + 阴影贴图 + G-Buffer 深度（透明 forward 手动遮挡用）
 layout(set = 0, binding = 0) uniform sampler2D _texture;
 layout(set = 0, binding = 1) uniform sampler2D _normalTexture;
 layout(set = 0, binding = 2) uniform sampler2D _shadowMap;
+layout(set = 0, binding = 3) uniform sampler2D _gbufDepth;
 
 layout(set = 1, binding = 0, std140) uniform Frame
 {
@@ -2495,6 +3092,9 @@ layout(set = 1, binding = 0, std140) uniform Frame
     mat4 ShadowMatrix;
     vec4 ShadowParams;
     vec4 DepthInfo;
+    mat4 InvViewProj;
+    vec4 ProjInfo;
+    vec4 ScreenInfo;       // xy = 渲染尺寸, zw = 1/尺寸（gl_FragCoord → uv 用）
 };
 
 // 阴影贴图里存的是打包的 24 位深度（R 高 8 位、G 中 8 位、B 低 8 位）
@@ -2543,19 +3143,13 @@ vec3 PackDepth01(float d)
 
 void main()
 {
+    // 透明 forward 没有深度附件：手动对比 G-Buffer 的不透明线性深度做遮挡（挡在后面就丢弃）
+    vec2 screenUv = gl_FragCoord.xy * ScreenInfo.zw;
+    float opaqueD = DecodeShadowDepth(texture(_gbufDepth, screenUv).rgb);
+    if (opaqueD < 0.9995 && fsin_Pos.z > opaqueD * DepthInfo.x + 1.0)
+        discard;
+
     float nLen = length(fsin_Normal);
-    // 反射率（供 SSR）：光滑度（1-粗糙度）× 金属权重；Unlit（无法线）为 0
-    float reflectivity = 0.0;
-    if (nLen > 1e-4)
-    {
-        float m0 = clamp(fsin_Material.x, 0.0, 1.0);
-        float r0 = clamp(fsin_Material.y, 0.04, 1.0);
-        reflectivity = clamp((1.0 - r0) * mix(0.45, 1.0, m0), 0.0, 1.0);
-    }
-
-    // 线性视图深度（相机相对 z / 远平面）→ 附件 1（SSAO/SSR 用来重建位置）；alpha = 反射率
-    fsout_DepthLinear = vec4(PackDepth01(fsin_Pos.z / max(DepthInfo.x, 1e-3)), reflectivity);
-
     vec4 tex = texture(_texture, fsin_UV);
     vec3 base = fsin_Color.rgb * tex.rgb;
     float a = clamp(fsin_Color.a * tex.a, 0.0, 1.0);
