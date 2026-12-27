@@ -3849,6 +3849,10 @@ void main()
     const int SAMPLES = 16;
     float occ = 0.0;
     float radius = Params.x;
+    // 掠射角下同一平面上的半球采样会沿屏幕深度梯度「自遮挡」成条带：
+    // 深度偏移随 (1 - N·V) 增大来压掉这种伪遮蔽
+    float facingNow = clamp(dot(N, -normalize(p)), 0.0, 1.0);
+    float depthBias = max(Params.y, radius * (1.0 - facingNow) * 0.6);
     for (int i = 0; i < SAMPLES; i++)
     {
         float fi = (float(i) + 0.5) / float(SAMPLES);
@@ -3870,7 +3874,7 @@ void main()
         // 遮挡体（场景表面）比采样点更靠近相机 → 计入遮蔽；
         // 但要按「深度差 vs 半径」做范围衰减，否则远处物体的深度差会制造大块光晕
         float diff = sp.z - sz;
-        if (diff > Params.y)
+        if (diff > depthBias)
         {
             float rc = clamp(radius / max(abs(diff), 1e-3), 0.0, 1.0);
             occ += rc * rc;
@@ -3880,8 +3884,7 @@ void main()
     float ao = 1.0 - occ / float(SAMPLES);
     ao = pow(clamp(ao, 0.0, 1.0), Params.w);
     // 掠射角抑制：表面越接近与视线平行，半球采样越容易自遮挡成条纹 → 按 N·V 淡出 AO
-    float facing = clamp(dot(N, -normalize(p)), 0.0, 1.0);
-    float strength = Params.z * smoothstep(0.08, 0.45, facing);
+    float strength = Params.z * smoothstep(0.08, 0.45, facingNow);
     ao = mix(1.0, ao, strength);
     fsout_Color = vec4(vec3(ao), 1.0);
 }";
