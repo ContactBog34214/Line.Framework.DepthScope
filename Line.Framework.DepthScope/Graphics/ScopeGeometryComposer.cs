@@ -488,29 +488,18 @@ public sealed class ScopeGeometryComposer
                     distanceClipVolume,
                     distanceClippedTris2
                 );
+                // 淡出由延迟光照阶段按重建深度统一输出 alpha（同一条不透明路径），
+                // 这样视距内与淡出带之间不会有渲染路径切换造成的接缝
+                EnsureBatch(m, false);
+                int before = vertexList.Count;
                 var cutSpan = distanceClippedTris2.Span;
                 for (int k = 0; k + 2 < cutSpan.Length; k += 3)
                 {
-                    ScopeVertex p0 = cutSpan[k];
-                    ScopeVertex p1 = cutSpan[k + 1];
-                    ScopeVertex p2 = cutSpan[k + 2];
-
-                    // 淡出：沿视线深度超过视距的顶点按淡出距离线性降 alpha
-                    bool anyFade = false;
-                    if (distFade > 0d)
-                    {
-                        FadeVertex(ref p0, fwd, distLimit, distFade, ref anyFade);
-                        FadeVertex(ref p1, fwd, distLimit, distFade, ref anyFade);
-                        FadeVertex(ref p2, fwd, distLimit, distFade, ref anyFade);
-                    }
-
-                    EnsureBatch(m, anyFade);
-                    int before = vertexList.Count;
-                    vertexList.Add(p0);
-                    vertexList.Add(p1);
-                    vertexList.Add(p2);
-                    batch.Count += vertexList.Count - before;
+                    vertexList.Add(cutSpan[k]);
+                    vertexList.Add(cutSpan[k + 1]);
+                    vertexList.Add(cutSpan[k + 2]);
                 }
+                batch.Count += vertexList.Count - before;
             }
         }
 
@@ -566,25 +555,6 @@ public sealed class ScopeGeometryComposer
     /// <summary>翻转一条边的朝向：法线取反（位置 / 颜色 / UV 不动）。</summary>
     private readonly ScopeVertexSink distanceClippedTris = new();
     private readonly ScopeVertexSink distanceClippedTris2 = new();
-
-    /// <summary>按沿视线深度做视距淡出：超过视距的顶点 alpha 乘 (边界-深度)/淡出距离。</summary>
-    private static void FadeVertex(
-        ref ScopeVertex v,
-        Vector3d forward,
-        double distLimit,
-        double distFade,
-        ref bool anyFade
-    )
-    {
-        double depth =
-            v.Position.X * forward.X + v.Position.Y * forward.Y + v.Position.Z * forward.Z;
-        if (depth <= distLimit)
-            return;
-        float f = (float)Math.Clamp((distLimit + distFade - depth) / distFade, 0d, 1d);
-        if (f < 0.999f)
-            anyFade = true;
-        v.Color.A *= f;
-    }
 
     /// <summary>先过容器 3D Clip（可选背面副本），结果写进 sink。</summary>
     private static void EmitContainerClipped(

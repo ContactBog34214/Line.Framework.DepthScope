@@ -38,9 +38,10 @@ public sealed class ScopeRenderer : IDisposable
     /// <summary>
     /// 帧 UBO 大小：mat4 ViewProj(64) + vec4 AmbientInfo(16) + vec4 LightPos[8](128)
     /// + vec4 LightColor[8](128) + mat4 ShadowMatrix(64) + vec4 ShadowParams(16)
-    /// + vec4 DepthInfo(16) + mat4 InvViewProj(64) + vec4 ProjInfo(16) + vec4 ScreenInfo(16) = 528。
+    /// + vec4 DepthInfo(16) + mat4 InvViewProj(64) + vec4 ProjInfo(16) + vec4 ScreenInfo(16)
+    /// + vec4 RenderInfo(16) + vec4 CameraFwd(16) = 560。
     /// </summary>
-    private const int FrameUniformBytes = 528;
+    private const int FrameUniformBytes = 560;
 
     /// <summary>SSAO 参数 UBO：mat4 VP(64) + mat4 InvVP(64) + vec4 Params + vec4 Screen + vec4 Proj = 176。</summary>
     private const int SsaoUniformBytes = 176;
@@ -110,6 +111,8 @@ public sealed class ScopeRenderer : IDisposable
     public bool AutoFar { get; set; } = true;
 
     private float effectiveFar = 10000f;
+    private float currentRenderDistance;
+    private float currentRenderDistanceFade;
 
     /// <summary>是否开启 SSAO（默认开启）。</summary>
     public bool SsaoEnabled { get; set; } = true;
@@ -703,6 +706,9 @@ public sealed class ScopeRenderer : IDisposable
         {
             effectiveFar = MathF.Max(camera.Far.Value, 1e-3f);
         }
+
+        currentRenderDistance = renderDistance;
+        currentRenderDistanceFade = distFade;
 
         // 渲染视距：远裁剪面放到「视距 + 淡出距离」（几何本身已在顶点管线按球面裁过，
         // 远平面这里兜底避免被更近的 far 提前切掉淡出带）
@@ -2016,6 +2022,17 @@ public sealed class ScopeRenderer : IDisposable
         data[130] = 1f / MathF.Max(viewW, 1f);
         data[131] = 1f / MathF.Max(viewH, 1f);
 
+        // 渲染视距：RenderInfo(132..135) x=视距 y=淡出距离；CameraFwd(136..139) = 相机朝向
+        data[132] = currentRenderDistance;
+        data[133] = currentRenderDistanceFade;
+        data[134] = 0f;
+        data[135] = 0f;
+        Vector3d fwd = camera.Forward;
+        data[136] = (float)fwd.X;
+        data[137] = (float)fwd.Y;
+        data[138] = (float)fwd.Z;
+        data[139] = 0f;
+
         slot.FrameBuffer.Update(0, MemoryMarshal.AsBytes(data));
     }
 
@@ -2984,6 +3001,8 @@ layout(set = 1, binding = 0, std140) uniform Frame
     mat4 InvViewProj;
     vec4 ProjInfo;   // x = M33, y = M43, z = 远平面
     vec4 ScreenInfo;
+    vec4 RenderInfo; // x = 渲染视距, y = 淡出距离
+    vec4 CameraFwd;  // xyz = 相机朝向（相机相对空间的视线深度 = dot(pos, xyz)）
 };
 
 float DecodeDepth(vec3 c)
@@ -3105,7 +3124,16 @@ void main()
         color += (diff + spec) * lc.rgb * att * ndl * PI * shadow;
     }
 
-    fsout_Color = vec4(clamp(color, 0.0, 1.0), 1.0);
+    // 渲染视距淡出：沿视线深度超过视距时按淡出距离线性降 alpha（输出预乘 alpha，
+    // 与不透明部分同一条延迟光照路径 → 视距内外衔接无接缝）
+    float fadeAlpha = 1.0;
+    if (RenderInfo.x > 0.0 && RenderInfo.y > 0.0)
+    {
+        float viewDepth = dot(pos, CameraFwd.xyz);
+        if (viewDepth > RenderInfo.x)
+            fadeAlpha = clamp((RenderInfo.x + RenderInfo.y - viewDepth) / RenderInfo.y, 0.0, 1.0);
+    }
+    fsout_Color = vec4(clamp(color, 0.0, 1.0) * fadeAlpha, fadeAlpha);
 }";
 
     private const string MeshVertexCode =
