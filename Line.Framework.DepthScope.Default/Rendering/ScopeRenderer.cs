@@ -37,9 +37,19 @@ public sealed class ScopeRenderer : IDisposable
 {
     /// <summary>
     /// 帧 UBO 大小：mat4 ViewProj(64) + vec4 AmbientInfo(16) + vec4 LightPos[8](128)
-    /// + vec4 LightColor[8](128) + mat4 ShadowMatrix(64) + vec4 ShadowParams(16) = 416。
+    /// + vec4 LightColor[8](128) + mat4 ShadowMatrix(64) + vec4 ShadowParams(16)
+    /// + vec4 DepthInfo(16) = 432。
     /// </summary>
-    private const int FrameUniformBytes = 416;
+    private const int FrameUniformBytes = 432;
+
+    /// <summary>SSAO 参数 UBO：mat4 VP(64) + mat4 InvVP(64) + vec4 Params + vec4 Screen + vec4 Proj = 176。</summary>
+    private const int SsaoUniformBytes = 176;
+
+    /// <summary>单颜色附件（RGBA8）的输出格式：Bloom / SSAO 等单目标全屏 pass 用。</summary>
+    private static readonly OutputFormatDescription SingleColorOutput = new()
+    {
+        ColorAttachments = [new OutputAttachmentDescription { Format = PixelFormat.R8G8B8A8UNorm }],
+    };
 
     /// <summary>阴影贴图边长（2048²）。</summary>
     private const uint ShadowMapSize = 2048;
@@ -88,6 +98,37 @@ public sealed class ScopeRenderer : IDisposable
 
     /// <summary>Bloom 强度（默认 0.6）。</summary>
     public float BloomIntensity { get; set; } = 0.6f;
+
+    // ---- SSAO（屏幕空间环境光遮蔽）----
+    private readonly IResourceLayout ssaoParamsLayout;
+
+    /// <summary>是否开启 SSAO（默认开启）。</summary>
+    public bool SsaoEnabled { get; set; } = true;
+
+    /// <summary>SSAO 采样半径（世界单位，默认 70）。</summary>
+    public float SsaoRadius { get; set; } = 70f;
+
+    /// <summary>SSAO 深度偏移（世界单位，默认 3）。</summary>
+    public float SsaoBias { get; set; } = 3f;
+
+    /// <summary>SSAO 强度（0..1，默认 0.9：最终 ao = mix(1, ao, 强度)）。</summary>
+    public float SsaoStrength { get; set; } = 0.9f;
+
+    /// <summary>SSAO 对比度（pow 指数，默认 1.5）。</summary>
+    public float SsaoPower { get; set; } = 1.5f;
+
+    private IShader ssaoFragmentShader;
+    private IPipeline ssaoPipeline;
+    private IDeviceBuffer ssaoParamBuffer;
+    private IResourceSet ssaoParamSet;
+    private IRenderTarget aoTargetA;
+    private IRenderTarget aoTargetB;
+    private IResourceSet aoSampleA;
+    private IResourceSet aoSampleB;
+    private IResourceSet ssaoDepthSet;
+    private ITexture ssaoDepthTex;
+    private uint aoW;
+    private uint aoH;
 
     // ---- 阴影贴图 pass（首次需要时创建）----
     private IRenderTarget shadowTarget;
@@ -157,8 +198,9 @@ public sealed class ScopeRenderer : IDisposable
     // 槽位只各自保留「直通 alpha 结果」（要给主 UI 采样、要跨帧存活）。
     private IRenderTarget sceneTarget;
     private IResourceSet sceneBloomSampleSet; // 场景纹理 + Bloom 内部采样布局
-    private IResourceSet resolveSceneSet; // (场景, Bloom) 两采样器，还原 pass 用
+    private IResourceSet resolveSceneSet; // (场景, Bloom, SSAO) 三采样器，还原 pass 用
     private ITexture resolveSceneBloomTex;
+    private ITexture resolveSceneAoTex;
     private uint sceneWidth;
     private uint sceneHeight;
     private IGraphicsFence sceneFence; // 上一次提交的 fence：它跑完（还原 pass 读完场景目标）前不能复用场景目标
@@ -260,6 +302,12 @@ public sealed class ScopeRenderer : IDisposable
                         Kind = ResourceKind.TextureSampler,
                         Stages = ShaderStage.Fragment,
                     },
+                    new()
+                    {
+                        Name = "Ssao",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
                 ],
             }
         );
@@ -304,6 +352,22 @@ public sealed class ScopeRenderer : IDisposable
                         Name = "Bloom",
                         Kind = ResourceKind.TextureSampler,
                         Stages = ShaderStage.Fragment,
+                    },
+                ],
+            }
+        );
+
+        ssaoParamsLayout = factory.CreateResourceLayout(
+            new ResourceLayoutCreateInfo
+            {
+                Elements =
+                [
+                    new()
+                    {
+                        Name = "SsaoParams",
+                        Kind = ResourceKind.UniformBuffer,
+                        Stages = ShaderStage.Fragment,
+                        SizeInBytes = SsaoUniformBytes,
                     },
                 ],
             }
@@ -463,9 +527,10 @@ public sealed class ScopeRenderer : IDisposable
             if (composer.HasShadowMap && hasGeometry && shadowPipeline != null)
                 RecordShadowPass(slot);
 
-            // 1) 3D pass → 场景目标（颜色 + 深度），视口 = 渲染分辨率（可能是 2× / N×）
+            // 1) 3D pass → 场景目标（颜色 + 线性深度打包 + 深度附件），视口 = 渲染分辨率
             commandList.SetRenderTarget(sceneTarget);
             commandList.ClearColorTarget(0, new RgbaFloat(0f, 0f, 0f, 0f));
+            commandList.ClearColorTarget(1, new RgbaFloat(1f, 1f, 1f, 1f));
             commandList.ClearDepthTarget(1f);
 
             // 按批次画：同材质/同贴图的连续顶点合在一次 Draw，贴图用 set = 1 绑定
@@ -476,13 +541,18 @@ public sealed class ScopeRenderer : IDisposable
             if (bloomOn)
                 RecordBloomPasses(sceneW, sceneH);
 
+            // 1.6) SSAO：半分辨率算 AO → 横模糊 → 纵模糊，结果在 aoTargetA
+            bool ssaoOn = SsaoEnabled;
+            if (ssaoOn)
+                RecordSsaoPasses(camera, renderSize, sceneW, sceneH);
+
             // 2) 还原 / 降采样 pass → 1× 的直通 alpha 目标
             //    （RGSS 时同一遍里做旋转网格 4 点降采样；Bloom 在这一遍里加回去）
             commandList.SetRenderTarget(slot.StraightTarget);
             commandList.ClearColorTarget(0, new RgbaFloat(0f, 0f, 0f, 0f));
             commandList.SetPipeline(unpremultiplyPipeline);
             commandList.SetViewport(0f, 0f, outW, outH);
-            commandList.SetGraphicsResourceSet(0, GetResolveSceneSet(bloomOn));
+            commandList.SetGraphicsResourceSet(0, GetResolveSceneSet(bloomOn, ssaoOn));
             commandList.SetGraphicsResourceSet(1, slot.ResolveSet);
             commandList.SetVertexBuffer(0, fullscreenQuadBuffer);
             commandList.Draw(6, 1, 0, 0);
@@ -725,12 +795,13 @@ public sealed class ScopeRenderer : IDisposable
             ? PixelFormat.D32FloatS8UInt
             : PixelFormat.D24UNormS8UInt;
 
+        // 两个颜色附件：0 = 颜色，1 = 线性视图深度（24 位打包，供 SSAO 重建位置）
         sceneTarget = factory.CreateRenderTarget(
             new RenderTargetCreateInfo
             {
                 Width = sceneW,
                 Height = sceneH,
-                ColorFormats = [PixelFormat.R8G8B8A8UNorm],
+                ColorFormats = [PixelFormat.R8G8B8A8UNorm, PixelFormat.R8G8B8A8UNorm],
                 DepthFormat = depthFormat,
             }
         );
@@ -884,6 +955,18 @@ public sealed class ScopeRenderer : IDisposable
                     },
                     new()
                     {
+                        Name = "Bloom",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "Ssao",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
                         Name = "Resolve",
                         Kind = ResourceKind.UniformBuffer,
                         Stages = ShaderStage.Fragment,
@@ -954,6 +1037,7 @@ public sealed class ScopeRenderer : IDisposable
                     DestinationAlphaFactor = BlendFactor.InverseSourceAlpha,
                     AlphaFunction = BlendOperation.Add,
                 },
+                new BlendAttachmentDescription { BlendEnabled = false },
             ],
         };
 
@@ -1114,7 +1198,7 @@ public sealed class ScopeRenderer : IDisposable
                         VertexLayouts = [fullscreenLayout],
                         Shaders = [fullscreenVertexShader, bloomFragmentShader],
                     },
-                    Outputs = sceneTarget.OutputFormat,
+                    Outputs = SingleColorOutput,
                     BlendState = BlendStateDescription.SingleDisabled,
                     DepthStencilState = DepthStencilStateDescription.Disabled,
                 },
@@ -1149,6 +1233,71 @@ public sealed class ScopeRenderer : IDisposable
         bloomExtractSet = MakeBloomParamSet(bloomExtractBuffer);
         bloomBlurHSet = MakeBloomParamSet(bloomBlurHBuffer);
         bloomBlurVSet = MakeBloomParamSet(bloomBlurVBuffer);
+
+        // ---- SSAO 管线与参数 ----
+        var ssaoHintLayout = factory.CreateResourceLayout(
+            new ResourceLayoutCreateInfo
+            {
+                Elements =
+                [
+                    new()
+                    {
+                        Name = "Depth",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "SsaoParams",
+                        Kind = ResourceKind.UniformBuffer,
+                        Stages = ShaderStage.Fragment,
+                        SizeInBytes = SsaoUniformBytes,
+                    },
+                ],
+            }
+        );
+        ssaoFragmentShader = factory.CreateShader(
+            new ShaderCreateInfo
+            {
+                Stage = ShaderStage.Fragment,
+                Bytes = Encoding.UTF8.GetBytes(SsaoFragmentCode),
+                EntryPoint = "main",
+                ResourceLayout = ssaoHintLayout,
+            }
+        );
+        ssaoPipeline = factory.CreatePipeline(
+            new PipelineCreateInfo
+            {
+                Mode = new GraphicsDescription
+                {
+                    RasterizerState = unpremultiplyRasterizer,
+                    PrimitiveTopology = PrimitiveTopology.TriangleList,
+                    ShaderSet = new()
+                    {
+                        VertexLayouts = [fullscreenLayout],
+                        Shaders = [fullscreenVertexShader, ssaoFragmentShader],
+                    },
+                    Outputs = SingleColorOutput,
+                    BlendState = BlendStateDescription.SingleDisabled,
+                    DepthStencilState = DepthStencilStateDescription.Disabled,
+                },
+                ResourceLayouts = [bloomSampleLayout, ssaoParamsLayout],
+            }
+        );
+        ssaoParamBuffer = factory.CreateBuffer(
+            new BufferCreateInfo
+            {
+                SizeInBytes = SsaoUniformBytes,
+                Usage = BufferUsage.Uniform | BufferUsage.Dynamic,
+            }
+        );
+        ssaoParamSet = factory.CreateResourceSet(
+            new ResourceSetCreateInfo
+            {
+                Layout = ssaoParamsLayout,
+                Bindings = [ResourceBinding.FromBuffer(ssaoParamBuffer)],
+            }
+        );
 
         // 全屏四边形：顶点固定，只上传一次
         fullscreenQuadBuffer = factory.CreateBuffer(
@@ -1266,6 +1415,12 @@ public sealed class ScopeRenderer : IDisposable
             data[103] = 1f / ShadowMapSize;
         }
 
+        // 深度附件用的远裁剪面（线性深度归一化除数）
+        data[104] = MathF.Max(camera.Far.Value, 1e-3f);
+        data[105] = 0f;
+        data[106] = 0f;
+        data[107] = 0f;
+
         slot.FrameBuffer.Update(0, MemoryMarshal.AsBytes(data));
     }
 
@@ -1333,10 +1488,15 @@ public sealed class ScopeRenderer : IDisposable
     }
 
     /// <summary>还原 pass 的 (场景, Bloom) 采样集（Bloom 关闭/目标重建时跟着换）。</summary>
-    private IResourceSet GetResolveSceneSet(bool bloomOn)
+    private IResourceSet GetResolveSceneSet(bool bloomOn, bool ssaoOn)
     {
         ITexture bloomTex = bloomOn ? bloomTargetA.ColorTextures[0] : whiteTexture;
-        if (resolveSceneSet != null && ReferenceEquals(resolveSceneBloomTex, bloomTex))
+        ITexture aoTex = ssaoOn ? aoTargetA.ColorTextures[0] : whiteTexture;
+        if (
+            resolveSceneSet != null
+            && ReferenceEquals(resolveSceneBloomTex, bloomTex)
+            && ReferenceEquals(resolveSceneAoTex, aoTex)
+        )
             return resolveSceneSet;
 
         Release(resolveSceneSet);
@@ -1348,10 +1508,12 @@ public sealed class ScopeRenderer : IDisposable
                 [
                     ResourceBinding.FromTextureSampler(sceneTarget.ColorTextures[0]),
                     ResourceBinding.FromTextureSampler(bloomTex),
+                    ResourceBinding.FromTextureSampler(aoTex),
                 ],
             }
         );
         resolveSceneBloomTex = bloomTex;
+        resolveSceneAoTex = aoTex;
         return resolveSceneSet;
     }
 
@@ -1402,6 +1564,135 @@ public sealed class ScopeRenderer : IDisposable
 
         UpdateBloomUniform(bloomBlurVBuffer, 2f, 0f, 0f, 1f / bloomH);
         DrawFullscreenBlit(bloomTargetA, bloomW, bloomH, bloomSampleB, bloomBlurVSet);
+    }
+
+    #endregion
+
+    #region SSAO
+
+    /// <summary>确保 SSAO 的半分辨率 AO 目标与采样集就绪。</summary>
+    private void EnsureSsaoTargets(uint srcW, uint srcH)
+    {
+        uint w = Math.Max(1u, srcW / 2u);
+        uint h = Math.Max(1u, srcH / 2u);
+        if (aoTargetA != null && aoW == w && aoH == h)
+            return;
+
+        Release(aoSampleA);
+        Release(aoSampleB);
+        Release(aoTargetA);
+        Release(aoTargetB);
+        aoSampleA = null;
+        aoSampleB = null;
+        aoTargetA = null;
+        aoTargetB = null;
+
+        aoW = w;
+        aoH = h;
+
+        var factory = device.ResourceFactory;
+        aoTargetA = factory.CreateRenderTarget(
+            new RenderTargetCreateInfo
+            {
+                Width = w,
+                Height = h,
+                ColorFormats = [PixelFormat.R8G8B8A8UNorm],
+            }
+        );
+        aoTargetB = factory.CreateRenderTarget(
+            new RenderTargetCreateInfo
+            {
+                Width = w,
+                Height = h,
+                ColorFormats = [PixelFormat.R8G8B8A8UNorm],
+            }
+        );
+        aoSampleA = factory.CreateResourceSet(
+            new ResourceSetCreateInfo
+            {
+                Layout = bloomSampleLayout,
+                Bindings = [ResourceBinding.FromTextureSampler(aoTargetA.ColorTextures[0])],
+            }
+        );
+        aoSampleB = factory.CreateResourceSet(
+            new ResourceSetCreateInfo
+            {
+                Layout = bloomSampleLayout,
+                Bindings = [ResourceBinding.FromTextureSampler(aoTargetB.ColorTextures[0])],
+            }
+        );
+    }
+
+    /// <summary>SSAO 采样集：场景的线性深度附件（最近邻采样，打包字节不能插值）。</summary>
+    private IResourceSet GetSsaoDepthSet()
+    {
+        ITexture depthTex = sceneTarget.ColorTextures[1];
+        if (ssaoDepthSet != null && ReferenceEquals(ssaoDepthTex, depthTex))
+            return ssaoDepthSet;
+
+        Release(ssaoDepthSet);
+        ssaoDepthSet = device.ResourceFactory.CreateResourceSet(
+            new ResourceSetCreateInfo
+            {
+                Layout = bloomSampleLayout,
+                Bindings =
+                [
+                    ResourceBinding.FromTextureSampler(depthTex, shadowSampler),
+                ],
+            }
+        );
+        ssaoDepthTex = depthTex;
+        return ssaoDepthSet;
+    }
+
+    /// <summary>录制 SSAO：算 AO（半分辨率）→ 横模糊 → 纵模糊，最终 AO 在 aoTargetA。</summary>
+    private void RecordSsaoPasses(ScopeCamera camera, Vector2 renderSize, uint sceneW, uint sceneH)
+    {
+        EnsureSsaoTargets(sceneW, sceneH);
+
+        // VP（相机相对）与逆矩阵：用于重建位置 / 把采样点投回屏幕
+        Matrix4x4 vp = camera.GetCameraRelativeViewProjection(renderSize);
+        Matrix4x4.Invert(vp, out Matrix4x4 invVp);
+
+        Span<float> data = stackalloc float[SsaoUniformBytes / 4];
+        data.Clear();
+        var vpFloats = MemoryMarshal.Cast<Matrix4x4, float>(MemoryMarshal.CreateSpan(ref vp, 1));
+        vpFloats.CopyTo(data[..16]);
+        var invFloats = MemoryMarshal.Cast<Matrix4x4, float>(
+            MemoryMarshal.CreateSpan(ref invVp, 1)
+        );
+        invFloats.CopyTo(data[16..32]);
+        data[32] = SsaoRadius;
+        data[33] = SsaoBias;
+        data[34] = SsaoStrength;
+        data[35] = SsaoPower;
+        data[36] = sceneW;
+        data[37] = sceneH;
+        data[38] = 1f / sceneW;
+        data[39] = 1f / sceneH;
+        // 从线性 z 反推 NDC z：ndcZ = M33 + M43 / z
+        data[40] = vp.M33;
+        data[41] = vp.M43;
+        data[42] = MathF.Max(camera.Far.Value, 1e-3f);
+        data[43] = 0f;
+        ssaoParamBuffer.Update(0, MemoryMarshal.AsBytes(data));
+
+        // 1) 算 AO（半分辨率）→ aoTargetA
+        commandList.SetRenderTarget(aoTargetA);
+        commandList.SetPipeline(ssaoPipeline);
+        commandList.SetViewport(0f, 0f, aoW, aoH);
+        commandList.SetGraphicsResourceSet(0, GetSsaoDepthSet());
+        commandList.SetGraphicsResourceSet(1, ssaoParamSet);
+        commandList.SetVertexBuffer(0, fullscreenQuadBuffer);
+        commandList.Draw(6, 1, 0, 0);
+
+        // 2) 横模糊 → aoTargetB（复用 Bloom 的模糊管线与参数集）
+        UpdateBloomUniform(bloomBlurHBuffer, 1f, 0f, 1f / aoW, 0f);
+        DrawFullscreenBlit(aoTargetB, aoW, aoH, aoSampleA, bloomBlurHSet);
+
+        // 3) 纵模糊 → aoTargetA
+        UpdateBloomUniform(bloomBlurVBuffer, 2f, 0f, 0f, 1f / aoH);
+        DrawFullscreenBlit(aoTargetA, aoW, aoH, aoSampleB, bloomBlurVSet);
     }
 
     #endregion
@@ -1635,6 +1926,28 @@ public sealed class ScopeRenderer : IDisposable
         foreach (var set in textureSets.Values)
             Release(set);
         textureSets.Clear();
+        Release(aoSampleA);
+        Release(aoSampleB);
+        Release(aoTargetA);
+        Release(aoTargetB);
+        Release(ssaoDepthSet);
+        Release(ssaoParamSet);
+        Release(ssaoParamBuffer);
+        Release(ssaoPipeline);
+        Release(ssaoFragmentShader);
+        aoSampleA = null;
+        aoSampleB = null;
+        aoTargetA = null;
+        aoTargetB = null;
+        ssaoDepthSet = null;
+        ssaoDepthTex = null;
+        ssaoParamSet = null;
+        ssaoParamBuffer = null;
+        ssaoPipeline = null;
+        ssaoFragmentShader = null;
+        aoW = 0;
+        aoH = 0;
+
         Release(bloomSampleA);
         Release(bloomSampleB);
         Release(bloomTargetA);
@@ -1699,6 +2012,7 @@ public sealed class ScopeRenderer : IDisposable
         Release(shadowSampler);
         Release(bloomParamsLayout);
         Release(bloomSampleLayout);
+        Release(ssaoParamsLayout);
         Release(resolveLayout);
         Release(resolveShaderHintLayout);
         Release(frameLayout);
@@ -1743,6 +2057,7 @@ layout(set = 1, binding = 0, std140) uniform Frame
     vec4 LightColor[8];    // rgb = 颜色×强度, w = Range(点光)
     mat4 ShadowMatrix;     // 相机相对位置 → 阴影正交裁剪空间
     vec4 ShadowParams;     // x = 启用, y = 深度偏移, z = 投射阴影的光源下标, w = 贴图 texel 大小
+    vec4 DepthInfo;        // x = 相机远裁剪面（线性深度归一化除数）
 };
 
 void main()
@@ -1765,6 +2080,7 @@ layout(location = 3) in vec3 fsin_Pos;
 layout(location = 4) in vec3 fsin_Material;
 
 layout(location = 0) out vec4 fsout_Color;
+layout(location = 1) out vec4 fsout_DepthLinear;
 
 // set = 0：贴图 + 法线贴图（没贴图时绑 1x1 白纹理 / 平坦法线纹理）
 layout(set = 0, binding = 0) uniform sampler2D _texture;
@@ -1779,6 +2095,7 @@ layout(set = 1, binding = 0, std140) uniform Frame
     vec4 LightColor[8];
     mat4 ShadowMatrix;
     vec4 ShadowParams;
+    vec4 DepthInfo;
 };
 
 // 阴影贴图里存的是打包的 24 位深度（R 高 8 位、G 中 8 位、B 低 8 位）
@@ -1800,8 +2117,22 @@ float SampleShadow(vec3 shadowPos)
 
 const float PI = 3.14159265359;
 
+// 把 0..1 的线性深度打包进 RGB（24 位，SSAO 采样用）
+vec3 PackDepth01(float d)
+{
+    float v = floor(clamp(d, 0.0, 1.0) * 16777215.0 + 0.5);
+    float r = floor(v / 65536.0);
+    v -= r * 65536.0;
+    float g = floor(v / 256.0);
+    float b = v - g * 256.0;
+    return vec3(r / 255.0, g / 255.0, b / 255.0);
+}
+
 void main()
 {
+    // 线性视图深度（相机相对 z / 远平面）→ 附件 1（SSAO 用来重建位置）
+    fsout_DepthLinear = vec4(PackDepth01(fsin_Pos.z / max(DepthInfo.x, 1e-3)), 1.0);
+
     vec4 tex = texture(_texture, fsin_UV);
     vec3 base = fsin_Color.rgb * tex.rgb;
     float a = clamp(fsin_Color.a * tex.a, 0.0, 1.0);
@@ -1929,6 +2260,7 @@ layout(location = 0) out vec4 fsout_Color;
 
 layout(set = 0, binding = 0) uniform sampler2D _texture;
 layout(set = 0, binding = 1) uniform sampler2D _bloom;
+layout(set = 0, binding = 2) uniform sampler2D _ssao;
 
 layout(set = 1, binding = 0, std140) uniform Resolve
 {
@@ -1965,6 +2297,9 @@ void main()
         sum += texture(_texture, uv + vec2( 0.125, -0.375) * step);
         c = Unpremultiply(sum * 0.25);
     }
+
+    // SSAO：环境光遮蔽乘到颜色上（关闭时绑白纹理，乘 1 无影响）
+    c.rgb *= texture(_ssao, fsin_UV).r;
 
     // Bloom：直通颜色空间里加回溢光（超出 1 的截到 1，保持 LDR 直通输出）
     if (Bloom.y > 0.5)
@@ -2005,6 +2340,106 @@ void main()
     sum += (texture(_texture, uv + dir * 1.3846).rgb + texture(_texture, uv - dir * 1.3846).rgb) * 0.316216;
     sum += (texture(_texture, uv + dir * 3.2308).rgb + texture(_texture, uv - dir * 3.2308).rgb) * 0.070270;
     fsout_Color = vec4(sum, 1.0);
+}";
+
+    private const string SsaoFragmentCode =
+        @"
+#version 450
+layout(location = 0) in vec2 fsin_UV;
+layout(location = 0) out vec4 fsout_Color;
+
+layout(set = 0, binding = 0) uniform sampler2D _depth;
+
+layout(set = 1, binding = 0, std140) uniform SsaoParams
+{
+    mat4 VP;
+    mat4 InvVP;
+    vec4 Params;   // x = 半径(世界单位), y = 深度偏移, z = 强度, w = 对比度(pow)
+    vec4 Screen;   // x = 场景宽, y = 场景高, z = 1/宽, w = 1/高
+    vec4 Proj;     // x = M33, y = M43, z = 远平面
+};
+
+float DecodeDepth(vec3 c)
+{
+    vec3 b = floor(c * 255.0 + 0.5);
+    return (b.r * 65536.0 + b.g * 256.0 + b.b) / 16777215.0;
+}
+
+float SampleLinearZ(vec2 uv)
+{
+    float d = DecodeDepth(texture(_depth, uv).rgb);
+    return d * Proj.z;
+}
+
+vec3 ReconstructPos(vec2 uv, float z)
+{
+    // 线性 z → NDC z：ndcZ = M33 + M43 / z
+    float ndcZ = Proj.x + Proj.y / max(z, 1e-4);
+    // SDL3 NDC：y 向上（uv 的 v=0 在上 → ndcY = 1 - 2v）
+    vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, ndcZ, 1.0);
+    vec4 p = InvVP * clip;
+    return p.xyz / max(p.w, 1e-6);
+}
+
+void main()
+{
+    vec2 uv = fsin_UV;
+    float d = DecodeDepth(texture(_depth, uv).rgb);
+    if (d >= 0.9995)
+    {
+        // 背景（远平面）：不遮蔽
+        fsout_Color = vec4(1.0);
+        return;
+    }
+
+    float z = d * Proj.z;
+    vec3 p = ReconstructPos(uv, z);
+
+    // 法线：用相邻像素重建出的位置求叉积（从深度反推，不需要法线附件）
+    vec3 pR = ReconstructPos(uv + vec2(Screen.z, 0.0), SampleLinearZ(uv + vec2(Screen.z, 0.0)));
+    vec3 pD = ReconstructPos(uv + vec2(0.0, Screen.w), SampleLinearZ(uv + vec2(0.0, Screen.w)));
+    vec3 N = normalize(cross(pR - p, pD - p));
+    if (dot(N, -normalize(p)) < 0.0)
+        N = -N;
+
+    // 逐像素旋转（哈希角度）
+    float rnd = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+    float ang = rnd * 6.2831853;
+    vec3 rv = vec3(cos(ang), sin(ang), 0.0);
+    vec3 T = normalize(rv - N * dot(rv, N));
+    vec3 B = cross(N, T);
+    mat3 TBN = mat3(T, B, N);
+
+    const int SAMPLES = 16;
+    float occ = 0.0;
+    float radius = Params.x;
+    for (int i = 0; i < SAMPLES; i++)
+    {
+        float fi = (float(i) + 0.5) / float(SAMPLES);
+        // 黄金角螺旋在半球内分布采样方向
+        float zdir = mix(0.12, 1.0, fi);
+        float rr = sqrt(max(0.0, 1.0 - zdir * zdir));
+        float th = ang + float(i) * 2.39996323;
+        vec3 s = vec3(cos(th) * rr, sin(th) * rr, zdir);
+        vec3 sp = p + TBN * s * radius * mix(0.15, 1.0, fi * fi);
+
+        vec4 clip = VP * vec4(sp, 1.0);
+        if (clip.w <= 0.0)
+            continue;
+        vec2 suv = vec2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+        if (suv.x <= 0.0 || suv.x >= 1.0 || suv.y <= 0.0 || suv.y >= 1.0)
+            continue;
+
+        float sz = SampleLinearZ(suv);
+        // 遮挡体（场景表面）比采样点更靠近相机 → 计入遮蔽
+        if (sz + Params.y < sp.z)
+            occ += 1.0;
+    }
+
+    float ao = 1.0 - occ / float(SAMPLES);
+    ao = pow(clamp(ao, 0.0, 1.0), Params.w);
+    ao = mix(1.0, ao, Params.z);
+    fsout_Color = vec4(vec3(ao), 1.0);
 }";
 
     private const string ShadowVertexCode =
