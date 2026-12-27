@@ -151,7 +151,7 @@ public sealed class ScopeRenderer : IDisposable
     public float FlareIntensity { get; set; } = 1.0f;
 
     /// <summary>光晕的高亮阈值（只对超过它的像素产生光晕，默认 0.85）。</summary>
-    public float FlareThreshold { get; set; } = 0.85f;
+    public float FlareThreshold { get; set; } = 0.9f;
 
     private IRenderTarget flareTarget;
     private uint flareW;
@@ -1788,7 +1788,8 @@ public sealed class ScopeRenderer : IDisposable
     private void RecordFlarePass(uint sceneW, uint sceneH)
     {
         EnsureFlareTarget(sceneW, sceneH);
-        UpdateBloomUniform(bloomExtractBuffer, 0f, FlareThreshold, 1f / sceneW, 1f / sceneH);
+        // mode 3 = 按亮度提取（饱和色面不会被当成光源 → 不会叠出整面虚影）
+        UpdateBloomUniform(bloomExtractBuffer, 3f, FlareThreshold, 1f / sceneW, 1f / sceneH);
         DrawFullscreenBlit(flareTarget, flareW, flareH, sceneBloomSampleSet, bloomExtractSet);
     }
 
@@ -2743,11 +2744,15 @@ layout(set = 1, binding = 0, std140) uniform BloomParams
 void main()
 {
     vec2 uv = fsin_UV;
-    if (Params.x < 0.5)
+    if (Params.x < 0.5 || Params.x > 2.5)
     {
-        // 提取高亮：只有超过阈值的部分进入 bloom（软膝）
+        // 提取高亮（软膝）：
+        //   mode 0 = 按最大通道（Bloom，饱和色也算亮）
+        //   mode 3 = 按 Rec.709 亮度（光晕：只认真正亮/白的光源，纯饱和色面不算）
         vec3 c = texture(_texture, uv).rgb;
-        float lum = max(c.r, max(c.g, c.b));
+        float lum = Params.x < 0.5
+            ? max(c.r, max(c.g, c.b))
+            : dot(c, vec3(0.2126, 0.7152, 0.0722));
         float k = max(lum - Params.y, 0.0) / max(lum, 1e-4);
         fsout_Color = vec4(c * k, 1.0);
         return;
