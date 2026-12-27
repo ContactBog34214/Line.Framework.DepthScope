@@ -2066,12 +2066,21 @@ public sealed class ScopeRenderer : IDisposable
 
         var factory = device.ResourceFactory;
 
+        // 阴影 pass 需要硬件深度测试来决定「谁离光更近」——否则后画的远物体会盖掉
+        // 先画的近物体深度（阴影就丢了）。真正给主 pass 用的深度仍打包在颜色里。
+        PixelFormat shadowDepthFormat = device.Capabilities.IsTextureFormatSupported(
+            PixelFormat.D24UNormS8UInt,
+            TextureUsage.DepthStencilTarget
+        )
+            ? PixelFormat.D24UNormS8UInt
+            : PixelFormat.D32FloatS8UInt;
         shadowTarget = factory.CreateRenderTarget(
             new RenderTargetCreateInfo
             {
                 Width = ShadowMapSize,
                 Height = ShadowMapSize,
                 ColorFormats = [PixelFormat.R8G8B8A8UNorm],
+                DepthFormat = shadowDepthFormat,
             }
         );
         shadowFrameBuffer = factory.CreateBuffer(
@@ -2145,8 +2154,9 @@ public sealed class ScopeRenderer : IDisposable
                     BlendState = BlendStateDescription.SingleDisabled,
                     DepthStencilState = new DepthStencilStateDescription
                     {
-                        DepthTestEnabled = false,
-                        DepthWriteEnabled = false,
+                        DepthTestEnabled = true,
+                        DepthWriteEnabled = true,
+                        DepthComparison = CompareFunction.LessOrEqual,
                     },
                 },
                 ResourceLayouts = [frameLayout],
@@ -2172,6 +2182,7 @@ public sealed class ScopeRenderer : IDisposable
 
         commandList.SetRenderTarget(shadowTarget);
         commandList.ClearColorTarget(0, new RgbaFloat(1f, 1f, 1f, 1f));
+        commandList.ClearDepthTarget(1f);
         commandList.SetPipeline(shadowPipeline);
         commandList.SetViewport(0f, 0f, ShadowMapSize, ShadowMapSize);
         commandList.SetGraphicsResourceSet(0, shadowFrameSet);
