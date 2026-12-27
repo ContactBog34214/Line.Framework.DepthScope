@@ -619,6 +619,11 @@ public sealed class ScopeRenderer : IDisposable
         uint straightW = Quantize(outW);
         uint straightH = Quantize(outH);
 
+        // 场景渲染尺寸 = 量化后的完整目标尺寸：这样 G-Buffer / 延迟光照 / SSAO / SSR 等各个
+        // 全屏 pass 的 uv 都是 0..1 覆盖整张纹理，不存在「只画到目标左上子矩形」的错位
+        // （此前渲染分辨率 0.5 时量化放大，右侧/下侧会缺一块）。
+        renderSize = new Vector2(sceneW, sceneH);
+
         // 1× 且无 RGSS：场景目标与直通目标同尺寸、不需要降采样。
         // 单槽即可（不会出现「同一槽位被本帧渲染覆盖、上帧还在被主 UI 采样」）——
         // 省掉一份输出尺寸的直通纹理。同队列提交顺序保证先渲染后采样。
@@ -689,7 +694,9 @@ public sealed class ScopeRenderer : IDisposable
         {
             // 0) 阴影 pass：从光源方向把不透明几何画进阴影贴图（颜色目标里存打包的深度）
             if (composer.HasShadowMap && hasGeometry && shadowPipeline != null)
+            {
                 RecordShadowPass(slot);
+            }
 
             // 1) GBuffer pass（不透明几何）→ G-Buffer 3 张附件 + 硬件深度
             commandList.SetRenderTarget(gbufTarget);
@@ -857,7 +864,6 @@ public sealed class ScopeRenderer : IDisposable
 
         commandList.SetPipeline(pipeline);
         commandList.SetViewport(0f, 0f, renderSize.X, renderSize.Y);
-        // set 1 = 帧 UBO；set 0 = 贴图布局（GBuffer 2 采样器 / forward 4 采样器）
         commandList.SetGraphicsResourceSet(1, slot.FrameSet);
         commandList.SetVertexBuffer(0, slot.VertexBuffer);
 
@@ -2575,6 +2581,7 @@ public sealed class ScopeRenderer : IDisposable
         data[colBase + 3] = isPoint ? range : 0f;
     }
 
+
     private void ReleaseSlots()
     {
         // sceneFence 与某个 slot.Fence 是同一个对象：清掉引用，由下面统一 Wait + Dispose
@@ -2608,13 +2615,19 @@ public sealed class ScopeRenderer : IDisposable
             Release(slot.VertexBuffer);
         }
 
+        // 先释放所有引用这些目标的资源集，再释放目标本身（否则驱动里会出现
+        // 「资源集还引用着已销毁纹理」→ 改分辨率时 SIGSEGV）
         Release(sceneBloomSampleSet);
         Release(resolveSceneSet);
         Release(lightingSet);
-        Release(gbufFallbackSet);
+        Release(ssaoDepthSet);
+        Release(ssrSampleSet);
         foreach (var set in gbufTextureSets.Values)
             Release(set);
         gbufTextureSets.Clear();
+        foreach (var set in textureSets.Values)
+            Release(set);
+        textureSets.Clear();
         sceneBloomSampleSet = null;
         resolveSceneSet = null;
         resolveSceneBloomTex = null;
@@ -2623,9 +2636,12 @@ public sealed class ScopeRenderer : IDisposable
         lightingAlbedoTex = null;
         lightingNormalTex = null;
         lightingDepthTex = null;
-        gbufFallbackSet = null;
-        Release(gbufTarget);
-        Release(litTarget);
+        ssaoDepthSet = null;
+        ssaoDepthTex = null;
+        ssrSampleSet = null;
+        ssrSampleDepthTex = null;
+        // Release(gbufTarget);
+        // Release(litTarget);
         gbufTarget = null;
         litTarget = null;
         sceneWidth = 0;
