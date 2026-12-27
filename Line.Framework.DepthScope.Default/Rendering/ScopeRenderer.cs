@@ -35,8 +35,14 @@ namespace Line.Framework.DepthScope.Rendering;
 /// </summary>
 public sealed class ScopeRenderer : IDisposable
 {
-    /// <summary>UBO 大小：mat4 ViewProj(64) + vec4 光照方向(12)+环境光(4)。</summary>
-    private const int FrameUniformBytes = 80;
+    /// <summary>
+    /// 帧 UBO 大小：mat4 ViewProj(64) + vec4 AmbientInfo(16) + vec4 LightPos[8](128)
+    /// + vec4 LightColor[8](128) = 336。
+    /// </summary>
+    private const int FrameUniformBytes = 336;
+
+    /// <summary>着色器里支持的最大光源数（与 Scope.MaxLights 一致）。</summary>
+    private const int FrameMaxLights = 8;
 
     private const int SlotCountLimit = 2;
 
@@ -47,6 +53,7 @@ public sealed class ScopeRenderer : IDisposable
     private readonly IResourceLayout quadLayout;
     private readonly IResourceLayout frameLayout;
     private readonly IResourceLayout sampleLayout;
+    private readonly IResourceLayout resolveSampleLayout;
     private readonly IResourceLayout resolveLayout;
     private IResourceLayout resolveShaderHintLayout;
     private readonly int bufferCount;
@@ -66,8 +73,9 @@ public sealed class ScopeRenderer : IDisposable
     private readonly bool immediateMode;
 
     private readonly ScopeGeometryComposer composer = new();
-    private readonly Dictionary<ITexture, IResourceSet> textureSets = [];
+    private readonly Dictionary<(ITexture Texture, ITexture Normal), IResourceSet> textureSets = [];
     private ITexture whiteTexture;
+    private ITexture flatNormalTexture;
     private IResourceSet whiteTextureSet;
     private IResourceLayout meshShaderHintLayout;
 
@@ -170,6 +178,28 @@ public sealed class ScopeRenderer : IDisposable
                     new()
                     {
                         Name = "Texture",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "NormalTexture",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                ],
+            }
+        );
+
+        // 还原 pass 只采场景纹理一张：单元素采样器布局（与网格的两采样器布局分开）
+        resolveSampleLayout = factory.CreateResourceLayout(
+            new ResourceLayoutCreateInfo
+            {
+                Elements =
+                [
+                    new()
+                    {
+                        Name = "Scene",
                         Kind = ResourceKind.TextureSampler,
                         Stages = ShaderStage.Fragment,
                     },
@@ -437,7 +467,7 @@ public sealed class ScopeRenderer : IDisposable
             if (count <= 0)
                 continue;
 
-            var set = GetTextureSet(b.Texture);
+            var set = GetTextureSet(b.Texture, b.NormalTexture);
             if (!ReferenceEquals(set, current))
             {
                 commandList.SetGraphicsResourceSet(0, set);
@@ -448,19 +478,30 @@ public sealed class ScopeRenderer : IDisposable
         }
     }
 
-    /// <summary>按贴图取（并缓存）资源集；null 用 1x1 白纹理兜底。</summary>
-    private IResourceSet GetTextureSet(ITexture texture)
+    /// <summary>按（贴图, 法线贴图）取并缓存资源集；null 用 1x1 白 / 平坦法线纹理兜底。</summary>
+    private IResourceSet GetTextureSet(ITexture texture, ITexture normalTexture)
     {
-        if (texture == null)
+        var tex = texture ?? whiteTexture;
+        var nrm = normalTexture ?? flatNormalTexture;
+        if (ReferenceEquals(tex, whiteTexture) && ReferenceEquals(nrm, flatNormalTexture))
             return whiteTextureSet;
 
-        if (textureSets.TryGetValue(texture, out var set))
+        var key = (tex, nrm);
+        if (textureSets.TryGetValue(key, out var set))
             return set;
 
         set = device.ResourceFactory.CreateResourceSet(
-            new ResourceSetCreateInfo { Layout = sampleLayout, Texture = texture }
+            new ResourceSetCreateInfo
+            {
+                Layout = sampleLayout,
+                Bindings =
+                [
+                    ResourceBinding.FromTextureSampler(tex),
+                    ResourceBinding.FromTextureSampler(nrm),
+                ],
+            }
         );
-        textureSets[texture] = set;
+        textureSets[key] = set;
         return set;
     }
 
@@ -559,7 +600,7 @@ public sealed class ScopeRenderer : IDisposable
         sceneSampleSet = factory.CreateResourceSet(
             new ResourceSetCreateInfo
             {
-                Layout = sampleLayout,
+                Layout = resolveSampleLayout,
                 Texture = sceneTarget.ColorTextures[0],
             }
         );
@@ -720,6 +761,7 @@ public sealed class ScopeRenderer : IDisposable
                 new() { Format = VertexFormat.Float3, Offset = 12 }, // Normal
                 new() { Format = VertexFormat.Float4, Offset = 24 }, // Color
                 new() { Format = VertexFormat.Float2, Offset = 40 }, // UV
+                new() { Format = VertexFormat.Float3, Offset = 48 }, // Material (metallic, roughness, normalStrength)
             ],
             Stride = ScopeVertex.SizeInBytes,
         };
@@ -821,8 +863,31 @@ public sealed class ScopeRenderer : IDisposable
             }
         );
         whiteTexture.Update(new byte[] { 255, 255, 255, 255 });
+
+        // 1x1 平坦法线纹理：切线空间 (0, 0, 1) 编码成 (128, 128, 255)
+        flatNormalTexture = factory.CreateTexture(
+            new TextureCreateInfo
+            {
+                Width = 1,
+                Height = 1,
+                Format = PixelFormat.R8G8B8A8UNorm,
+                Usage = TextureUsage.Sampled,
+                MipLevels = 1,
+                ArrayLayers = 1,
+            }
+        );
+        flatNormalTexture.Update(new byte[] { 128, 128, 255, 255 });
+
         whiteTextureSet = factory.CreateResourceSet(
-            new ResourceSetCreateInfo { Layout = sampleLayout, Texture = whiteTexture }
+            new ResourceSetCreateInfo
+            {
+                Layout = sampleLayout,
+                Bindings =
+                [
+                    ResourceBinding.FromTextureSampler(whiteTexture),
+                    ResourceBinding.FromTextureSampler(flatNormalTexture),
+                ],
+            }
         );
 
         var unpremultiplyRasterizer = new RasterizerStateDescription
@@ -852,7 +917,7 @@ public sealed class ScopeRenderer : IDisposable
             new PipelineCreateInfo
             {
                 Mode = unpremultiplyDescription,
-                ResourceLayouts = [sampleLayout, resolveLayout],
+                ResourceLayouts = [resolveSampleLayout, resolveLayout],
             }
         );
 
@@ -912,19 +977,98 @@ public sealed class ScopeRenderer : IDisposable
         // 顶点已是相机相对坐标（渲染器在 CPU 侧减去了相机位置），所以矩阵不含相机平移
         Matrix4x4 vp = camera.GetCameraRelativeViewProjection(new Vector2(viewW, viewH));
 
+        // 布局（float 下标）：
+        //   0..15  mat4 ViewProj
+        //   16..19 vec4 AmbientInfo  x=环境光强度 y=光源数
+        //   20..51 vec4 LightPos[8]   xyz=相机相对位置(点光)/指向光源方向(方向光) w=类型(0 方向 1 点)
+        //   52..83 vec4 LightColor[8] rgb=颜色×强度 w=Range(点光)
         Span<float> data = stackalloc float[FrameUniformBytes / 4];
+        data.Clear();
         var vpFloats = MemoryMarshal.Cast<Matrix4x4, float>(MemoryMarshal.CreateSpan(ref vp, 1));
         vpFloats.CopyTo(data[..16]);
 
-        Vector3 light = scope.LightDirection;
-        float len = light.Length();
-        light = len > 1e-8f ? light / len : new Vector3(0f, -1f, 0f);
-        data[16] = light.X;
-        data[17] = light.Y;
-        data[18] = light.Z;
-        data[19] = scope.AmbientLight;
+        float ambient = Math.Clamp(scope.AmbientLight, 0f, 1f);
+        IReadOnlyList<ScopeLight> lights = scope.Lights;
+        int count = Math.Min(lights.Count, FrameMaxLights);
+        Vector3d cameraPos = camera.Position;
+
+        if (count == 0)
+        {
+            // 兼容旧行为：没有显式光源时用 LightDirection 合成一盏方向光，
+            // 强度取 1 - 环境光，效果与旧的 Lambert + 环境光一致。
+            Vector3 d = scope.LightDirection;
+            Vector3d dir = new Vector3d(d.X, d.Y, d.Z).Normalized();
+            if (dir.LengthSquared() < 1e-12)
+                dir = new Vector3d(0f, -1f, 0f);
+            WriteLight(data, 0, dir, isPoint: false, new Vector3(1f, 1f, 1f) * (1f - ambient), 0f);
+            count = 1;
+        }
+        else
+        {
+            int written = 0;
+            for (int i = 0; i < lights.Count && written < FrameMaxLights; i++)
+            {
+                ScopeLight light = lights[i];
+                if (light == null)
+                    continue;
+
+                RgbaFloat c = light.Color;
+                float intensity = MathF.Max(0f, light.Intensity);
+                var color = new Vector3(c.R, c.G, c.B) * intensity;
+
+                if (light.Type == ScopeLightType.Point)
+                {
+                    Vector3d rel = light.Position.Value - cameraPos;
+                    WriteLight(
+                        data,
+                        written,
+                        rel,
+                        isPoint: true,
+                        color,
+                        MathF.Max(light.Range, 1e-3f)
+                    );
+                }
+                else
+                {
+                    Vector3d dir = light.Direction.Value.Normalized();
+                    if (dir.LengthSquared() < 1e-12)
+                        dir = new Vector3d(0f, -1f, 0f);
+                    WriteLight(data, written, dir, isPoint: false, color, 0f);
+                }
+                written++;
+            }
+            count = written;
+        }
+
+        data[16] = ambient;
+        data[17] = count;
+        data[18] = 0f;
+        data[19] = 0f;
 
         slot.FrameBuffer.Update(0, MemoryMarshal.AsBytes(data));
+    }
+
+    /// <summary>把一盏光源写进帧 UBO 的对应槽位。</summary>
+    private static void WriteLight(
+        Span<float> data,
+        int index,
+        Vector3d dirOrPos,
+        bool isPoint,
+        Vector3 color,
+        float range
+    )
+    {
+        int posBase = 20 + index * 4;
+        data[posBase + 0] = (float)dirOrPos.X;
+        data[posBase + 1] = (float)dirOrPos.Y;
+        data[posBase + 2] = (float)dirOrPos.Z;
+        data[posBase + 3] = isPoint ? 1f : 0f;
+
+        int colBase = 52 + index * 4;
+        data[colBase + 0] = color.X;
+        data[colBase + 1] = color.Y;
+        data[colBase + 2] = color.Z;
+        data[colBase + 3] = isPoint ? range : 0f;
     }
 
     private void ReleaseSlots()
@@ -1000,8 +1144,10 @@ public sealed class ScopeRenderer : IDisposable
         textureSets.Clear();
         Release(whiteTextureSet);
         Release(whiteTexture);
+        Release(flatNormalTexture);
         whiteTextureSet = null;
         whiteTexture = null;
+        flatNormalTexture = null;
         Release(meshShaderHintLayout);
         meshShaderHintLayout = null;
 
@@ -1016,6 +1162,7 @@ public sealed class ScopeRenderer : IDisposable
         Release(meshFragmentShader);
         Release(meshVertexShader);
         Release(sampleLayout);
+        Release(resolveSampleLayout);
         Release(resolveLayout);
         Release(resolveShaderHintLayout);
         Release(frameLayout);
@@ -1042,17 +1189,22 @@ layout(location = 0) in vec3 Position;
 layout(location = 1) in vec3 Normal;
 layout(location = 2) in vec4 Color;
 layout(location = 3) in vec2 UV;
+layout(location = 4) in vec3 Material;
 
 layout(location = 0) out vec4 fsin_Color;
 layout(location = 1) out vec3 fsin_Normal;
 layout(location = 2) out vec2 fsin_UV;
+layout(location = 3) out vec3 fsin_Pos;
+layout(location = 4) out vec3 fsin_Material;
 
 // set 是 ResourceLayouts 的下标：第 1 个布局 = 帧参数 UBO
 //（第 0 个布局是贴图采样器；SDL3 把 layout 槽位直接当采样器槽位，采样器必须排在最前）。
 layout(set = 1, binding = 0, std140) uniform Frame
 {
     mat4 ViewProj;
-    vec4 Light; // xyz = 指向光源的方向，w = 环境光强度
+    vec4 AmbientInfo;      // x = 环境光强度, y = 光源数
+    vec4 LightPos[8];      // xyz = 相机相对位置(点光)/指向光源方向(方向光), w = 类型(0 方向, 1 点)
+    vec4 LightColor[8];    // rgb = 颜色×强度, w = Range(点光)
 };
 
 void main()
@@ -1061,6 +1213,8 @@ void main()
     fsin_Color = Color;
     fsin_Normal = Normal;
     fsin_UV = UV;
+    fsin_Pos = Position;
+    fsin_Material = Material;
 }";
 
     private const string MeshFragmentCode =
@@ -1069,34 +1223,121 @@ void main()
 layout(location = 0) in vec4 fsin_Color;
 layout(location = 1) in vec3 fsin_Normal;
 layout(location = 2) in vec2 fsin_UV;
+layout(location = 3) in vec3 fsin_Pos;
+layout(location = 4) in vec3 fsin_Material;
 
 layout(location = 0) out vec4 fsout_Color;
 
-// set = 0：贴图（没贴图的材质绑 1x1 白纹理，乘法是恒等）
+// set = 0：贴图 + 法线贴图（没贴图时绑 1x1 白纹理 / 平坦法线纹理）
 layout(set = 0, binding = 0) uniform sampler2D _texture;
+layout(set = 0, binding = 1) uniform sampler2D _normalTexture;
 
 layout(set = 1, binding = 0, std140) uniform Frame
 {
     mat4 ViewProj;
-    vec4 Light;
+    vec4 AmbientInfo;
+    vec4 LightPos[8];
+    vec4 LightColor[8];
 };
+
+const float PI = 3.14159265359;
 
 void main()
 {
-    float nLen = length(fsin_Normal);
-    vec3 n = nLen > 1e-4 ? fsin_Normal / nLen : vec3(0.0);
-    float ndl = max(dot(n, Light.xyz), 0.0);
-    float ambient = clamp(Light.w, 0.0, 1.0);
-    // 法线长度为 0（CPU 端按材质 Unlit 清零）= 不受光照，原色输出
-    float light = nLen > 1e-4 ? (ambient + (1.0 - ambient) * ndl) : 1.0;
-
     vec4 tex = texture(_texture, fsin_UV);
     vec3 base = fsin_Color.rgb * tex.rgb;
     float a = clamp(fsin_Color.a * tex.a, 0.0, 1.0);
 
-    vec3 lit = base * light;
-    // 预乘 alpha 输出：场景目标里存的就是预乘结果，由还原 pass 转回直通。
-    fsout_Color = vec4(lit * a, a);
+    float nLen = length(fsin_Normal);
+    // 法线长度为 0（CPU 端按材质 Unlit 清零）= 不受光照，原色输出
+    if (nLen <= 1e-4)
+    {
+        fsout_Color = vec4(base * a, a);
+        return;
+    }
+
+    vec3 N = fsin_Normal / nLen;
+    float metallic = clamp(fsin_Material.x, 0.0, 1.0);
+    float roughness = clamp(fsin_Material.y, 0.04, 1.0);
+    float normalStrength = fsin_Material.z;
+
+    // 法线贴图：切线基用屏幕导数算（不需要顶点切线）
+    vec3 nm = texture(_normalTexture, fsin_UV).xyz * 2.0 - 1.0;
+    nm.xy *= normalStrength;
+    vec3 dp1 = dFdx(fsin_Pos);
+    vec3 dp2 = dFdy(fsin_Pos);
+    vec2 duv1 = dFdx(fsin_UV);
+    vec2 duv2 = dFdy(fsin_UV);
+    vec3 dp2perp = cross(dp2, N);
+    vec3 dp1perp = cross(N, dp1);
+    vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+    vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+    float tb = max(dot(T, T), dot(B, B));
+    if (tb > 1e-12)
+    {
+        float invmax = inversesqrt(tb);
+        mat3 TBN = mat3(T * invmax, B * invmax, N);
+        N = normalize(TBN * vec3(nm.xy, max(nm.z, 0.0)));
+    }
+
+    // 相机相对空间里相机在原点，视线方向 = -位置
+    vec3 V = normalize(-fsin_Pos);
+    float ndv = max(dot(N, V), 1e-4);
+    vec3 F0 = mix(vec3(0.04), base, metallic);
+    float alpha = roughness * roughness;
+    float a2 = alpha * alpha;
+    float k = (roughness + 1.0);
+    k = k * k / 8.0;
+
+    // 环境光（简化：只做漫反射衰减）
+    vec3 color = AmbientInfo.x * base * (1.0 - 0.5 * metallic);
+
+    int count = int(AmbientInfo.y + 0.5);
+    for (int i = 0; i < count; i++)
+    {
+        vec4 lp = LightPos[i];
+        vec4 lc = LightColor[i];
+        vec3 L;
+        float att = 1.0;
+        if (lp.w < 0.5)
+        {
+            L = normalize(lp.xyz);
+        }
+        else
+        {
+            vec3 d = lp.xyz - fsin_Pos;
+            float dist = length(d);
+            L = d / max(dist, 1e-4);
+            float r = max(lc.w, 1e-3);
+            float ratio = dist / r;
+            float t = clamp(1.0 - pow(ratio, 4.0), 0.0, 1.0);
+            // 半径处平滑归零 + 简化的平方反比（dist = Range/4 时约 0.5，强度手感 ≈ 1..5）
+            att = t * t / (1.0 + 16.0 * ratio * ratio);
+        }
+
+        float ndl = max(dot(N, L), 0.0);
+        if (ndl <= 0.0 || att <= 0.0)
+            continue;
+
+        vec3 H = normalize(V + L);
+        float ndh = max(dot(N, H), 0.0);
+        float vdh = max(dot(V, H), 0.0);
+
+        // GGX 法线分布
+        float dd = ndh * ndh * (a2 - 1.0) + 1.0;
+        float D = a2 / (PI * dd * dd);
+        // Smith 几何项（Schlick-GGX）
+        float G = (ndl / (ndl * (1.0 - k) + k)) * (ndv / (ndv * (1.0 - k) + k));
+        // Schlick 菲涅尔
+        vec3 F = F0 + (1.0 - F0) * pow(1.0 - vdh, 5.0);
+
+        vec3 spec = D * G * F / (4.0 * ndl * ndv + 1e-4);
+        vec3 diff = (1.0 - F) * (1.0 - metallic) * base / PI;
+        // ×PI 让「强度 1 的白色方向光」在正照时亮度 ≈ 反照率（和旧公式手感一致）
+        color += (diff + spec) * lc.rgb * att * ndl * PI;
+    }
+
+    fsout_Color = vec4(clamp(color, 0.0, 1.0) * a, a);
 }";
 
     private const string FullscreenVertexCode =

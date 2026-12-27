@@ -70,6 +70,80 @@ public sealed class ScopeMaterial
 
     private bool unlit;
 
+    private DynamicValue<float> metallic = new(0f);
+    private DynamicValue<float> roughness = new(0.8f);
+    private DynamicValue<float> normalStrength = new(1f);
+    private ITexture normalTexture;
+
+    /// <summary>金属度（0 = 绝缘体，1 = 金属；PBR 的 F0 在 0.04 与反照率间混合）。</summary>
+    public DynamicValue<float> Metallic
+    {
+        get => metallic;
+        set
+        {
+            if (ReferenceEquals(metallic, value))
+                return;
+            if (metallic != null)
+                metallic.OnChange -= HandleFloatChanged;
+            metallic = value ?? new(0f);
+            metallic.OnChange += HandleFloatChanged;
+            Changed?.Invoke(this);
+        }
+    }
+
+    /// <summary>粗糙度（0..1，默认 0.8；越小高光越锐利）。</summary>
+    public DynamicValue<float> Roughness
+    {
+        get => roughness;
+        set
+        {
+            if (ReferenceEquals(roughness, value))
+                return;
+            if (roughness != null)
+                roughness.OnChange -= HandleFloatChanged;
+            roughness = value ?? new(0.8f);
+            roughness.OnChange += HandleFloatChanged;
+            Changed?.Invoke(this);
+        }
+    }
+
+    /// <summary>法线强度（默认 1；0 = 完全忽略法线贴图）。</summary>
+    public DynamicValue<float> NormalStrength
+    {
+        get => normalStrength;
+        set
+        {
+            if (ReferenceEquals(normalStrength, value))
+                return;
+            if (normalStrength != null)
+                normalStrength.OnChange -= HandleFloatChanged;
+            normalStrength = value ?? new(1f);
+            normalStrength.OnChange += HandleFloatChanged;
+            Changed?.Invoke(this);
+        }
+    }
+
+    /// <summary>
+    /// 法线贴图（切线空间；<c>null</c> = 平坦法线）。
+    /// <para>
+    /// 切线基用屏幕导数在片元里算，不需要顶点切线/副切线；纹理需以
+    /// <see cref="TextureUsage.Sampled"/> 创建。
+    /// </para>
+    /// </summary>
+    public ITexture NormalTexture
+    {
+        get => normalTexture;
+        set
+        {
+            if (ReferenceEquals(normalTexture, value))
+                return;
+            normalTexture = value;
+            Changed?.Invoke(this);
+        }
+    }
+
+    private void HandleFloatChanged(float _) => Changed?.Invoke(this);
+
     /// <summary>是否走透明段（不写深度、按距离排序）。</summary>
     public bool Transparent
     {

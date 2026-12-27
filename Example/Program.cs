@@ -164,7 +164,30 @@ public static class Program
         scope.Camera.Position = new Vector3d(0f, 0f, -520f);
         scope.Camera.FieldOfView = 55f;
 
-        var boxMat = new ScopeMaterial { Color = new RgbaFloat(0.45f, 0.55f, 1f, 1f) };
+        // ---- 多光源：一盏方向光（主光）+ 一盏绕场转的点光（暖色）----
+        var sunLight = new ScopeLight
+        {
+            Type = ScopeLightType.Directional,
+            Direction = new Vector3d(0.3d, -0.7d, -0.5d),
+            Color = new RgbaFloat(1f, 0.96f, 0.9f, 1f),
+            Intensity = 0.7f,
+        };
+        var lampLight = new ScopeLight
+        {
+            Type = ScopeLightType.Point,
+            Position = new Vector3d(-180d, 40d, -140d),
+            Color = new RgbaFloat(1f, 0.55f, 0.25f, 1f),
+            Intensity = 4f,
+            Range = 420f,
+        };
+        scope.AddLight(sunLight);
+        scope.AddLight(lampLight);
+
+        var boxMat = new ScopeMaterial
+        {
+            Color = new RgbaFloat(0.45f, 0.55f, 1f, 1f),
+            Roughness = 0.55f,
+        };
         var boxModel = new ScopeBox
         {
             Name = "Box",
@@ -213,11 +236,21 @@ public static class Program
             }
         }
 
+        // 程序化法线贴图（64x64 波纹）：切线空间法线，正常化后打包成 RGB
+        var normalTex = CreateRippleNormalTexture(gpuModule.Device, 64);
+
         var ball = new ScopeBall
         {
             Name = "Ball",
             Radius = 70f,
-            Material = new ScopeMaterial { Color = new RgbaFloat(1f, 0.55f, 0.35f, 1f) },
+            Material = new ScopeMaterial
+            {
+                Color = new RgbaFloat(1f, 0.55f, 0.35f, 1f),
+                Metallic = 0.35f,
+                Roughness = 0.4f,
+                NormalTexture = normalTex,
+                NormalStrength = 0.6f,
+            },
         };
         ball.Position = new Vector3d(-210f, 20f, -40f);
         scope.AddChild(ball);
@@ -231,6 +264,7 @@ public static class Program
             {
                 Color = new RgbaFloat(0.4f, 0.9f, 0.8f, 0.35f),
                 Transparent = true,
+                Roughness = 0.2f,
             },
         };
         glass.Position = new Vector3d(210f, -30f, 30f);
@@ -240,7 +274,11 @@ public static class Program
         var pyramid = ScopeOBJ.Parse(PyramidObj);
         pyramid.Name = "Pyramid";
         pyramid.Position = new Vector3d(0f, 150f, 40f);
-        pyramid.Material = new ScopeMaterial { Color = new RgbaFloat(0.6f, 0.9f, 0.5f, 1f) };
+        pyramid.Material = new ScopeMaterial
+        {
+            Color = new RgbaFloat(0.6f, 0.9f, 0.5f, 1f),
+            Roughness = 0.45f,
+        };
         pyramid.SetMaterial("base", new ScopeMaterial { Color = new RgbaFloat(0.35f, 0.5f, 0.3f, 1f) });
         scope.AddChild(pyramid);
 
@@ -308,7 +346,7 @@ public static class Program
             Position = new Coord2(Vector2.Zero, Vector2.Zero),
             Size = new Coord2(Vector2.Zero, Vector2.One),
             TouchMode = TouchMode.All,
-            ResolutionScale = 2f, // 超采样倍率（正数）
+            ResolutionScale = 0.5f, // 渲染倍率（0.5 = 半分辨率渲染再放大）
             RGSS = true, // 旋转网格 4 点降采样（按钮切换）
         };
         root.AddChild(view);
@@ -790,6 +828,12 @@ public static class Program
             pyramid.Rotation = new Vector3d(0f, t * 30f + 45f, 0f);
             // 容器整组旋转（子对象的位置/朝向都跟着转）
             cluster.Rotation = new Vector3d(0f, t * 55f, t * 18f);
+            // 点光绕场景转（暖色灯从左前扫到右前）
+            lampLight.Position = new Vector3d(
+                Math.Sin(t * 0.8) * 260d,
+                40d + Math.Sin(t * 1.3) * 60d,
+                -160d
+            );
 
             // 十字准心：每帧用当前指针（UI 空间）做一次拾取，更新屏上的准心位置
             // （不依赖鼠标移动事件：锁光标 / 程序改光标位置时也能跟手）
@@ -840,5 +884,38 @@ public static class Program
                     screenText.Text = screenLine;
             }
         };
+    }
+    /// <summary>程序化法线贴图：正弦波纹（切线空间法线编码成 RGBA8），示例用。</summary>
+    static ITexture CreateRippleNormalTexture(IGraphicsDevice device, int size)
+    {
+        var bytes = new byte[size * size * 4];
+        for (int y = 0; y < size; y++)
+        for (int x = 0; x < size; x++)
+        {
+            float u = x / (float)size;
+            float v = y / (float)size;
+            // 高度场 h = sin，法线 = 高度场的梯度（取负）
+            float dhdu = MathF.Cos(u * MathF.PI * 2f * 4f) * MathF.PI * 2f * 4f;
+            float dhdv = MathF.Cos(v * MathF.PI * 2f * 4f) * MathF.PI * 2f * 4f;
+            var n = Vector3.Normalize(new Vector3(-dhdu, -dhdv, 6f));
+            int o = (y * size + x) * 4;
+            bytes[o + 0] = (byte)Math.Clamp((n.X * 0.5f + 0.5f) * 255f, 0f, 255f);
+            bytes[o + 1] = (byte)Math.Clamp((n.Y * 0.5f + 0.5f) * 255f, 0f, 255f);
+            bytes[o + 2] = (byte)Math.Clamp((n.Z * 0.5f + 0.5f) * 255f, 0f, 255f);
+            bytes[o + 3] = 255;
+        }
+        var tex = device.ResourceFactory.CreateTexture(
+            new TextureCreateInfo
+            {
+                Width = (uint)size,
+                Height = (uint)size,
+                Format = PixelFormat.R8G8B8A8UNorm,
+                Usage = TextureUsage.Sampled,
+                MipLevels = 1,
+                ArrayLayers = 1,
+            }
+        );
+        tex.Update(bytes);
+        return tex;
     }
 }

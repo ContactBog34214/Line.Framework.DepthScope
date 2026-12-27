@@ -18,6 +18,9 @@ public struct ScopeBatch
     /// <summary>材质贴图（null = 不采样）。</summary>
     public ITexture Texture;
 
+    /// <summary>法线贴图（null = 平坦法线）。</summary>
+    public ITexture NormalTexture;
+
     /// <summary>所在块到相机距离的平方（透明批次从远到近排序用）。</summary>
     public double DepthSquared;
 
@@ -203,6 +206,7 @@ public sealed class ScopeGeometryComposer
                     Start = vertexList.Count,
                     Count = 0,
                     Texture = m.Texture,
+                    NormalTexture = m.NormalTexture,
                     DepthSquared = depthSquared,
                     Order = batchOrder++,
                 };
@@ -287,6 +291,11 @@ public sealed class ScopeGeometryComposer
             v.Color.A * mc.A * opacity
         );
 
-        return new ScopeVertex(p, n, color, v.UV);
+        var material = new Vector3(
+            m.Metallic.Value,
+            m.Roughness.Value,
+            m.NormalStrength.Value
+        );
+        return new ScopeVertex(p, n, color, v.UV, material);
     }
 }
