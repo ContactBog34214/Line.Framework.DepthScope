@@ -21,6 +21,12 @@ public struct ScopeBatch
     /// <summary>法线贴图（null = 平坦法线）。</summary>
     public ITexture NormalTexture;
 
+    /// <summary>
+    /// 是否作为阴影投射者（不透明材质为 true；真透明材质为 false；
+    /// 视距淡出带里的不透明材质仍为 true —— 它们只是渲染时走透明混合，同样要投影）。
+    /// </summary>
+    public bool ShadowCaster;
+
     /// <summary>所在块到相机距离的平方（透明批次从远到近排序用）。</summary>
     public double DepthSquared;
 
@@ -421,6 +427,7 @@ public sealed class ScopeGeometryComposer
                 Count = 0,
                 Texture = m.Texture,
                 NormalTexture = m.NormalTexture,
+                ShadowCaster = !m.Transparent,
                 DepthSquared = depthSquared,
                 Order = batchOrder++,
             };

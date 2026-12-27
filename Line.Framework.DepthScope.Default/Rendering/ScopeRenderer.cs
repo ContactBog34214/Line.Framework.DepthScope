@@ -2608,6 +2608,18 @@ public sealed class ScopeRenderer : IDisposable
                 continue;
             commandList.Draw((uint)count, 1, (uint)b.Start, 0);
         }
+        // 视距淡出带里的不透明材质也在透明列表里：它们同样要投影
+        var transparentBatches = composer.TransparentBatches;
+        for (int i = 0; i < transparentBatches.Count; i++)
+        {
+            var b = transparentBatches[i];
+            if (!b.ShadowCaster)
+                continue;
+            int count = b.Count - b.Count % 3;
+            if (count <= 0)
+                continue;
+            commandList.Draw((uint)count, 1, (uint)b.Start, 0);
+        }
     }
 
     /// <summary>把一盏光源写进帧 UBO 的对应槽位。</summary>
