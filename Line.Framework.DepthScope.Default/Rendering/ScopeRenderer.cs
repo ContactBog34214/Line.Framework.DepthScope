@@ -49,21 +49,48 @@ public sealed class ScopeRenderer : IDisposable
 
     private const int SlotCountLimit = 2;
 
-    /// <summary>降采样 / 还原 pass 的 UBO：vec4 UvScaleAndStep + vec4 Params。</summary>
-    private const int ResolveUniformBytes = 32;
+    /// <summary>降采样 / 还原 pass 的 UBO：vec4 UvScaleAndStep + vec4 Params + vec4 Bloom。</summary>
+    private const int ResolveUniformBytes = 48;
+
+    /// <summary>Bloom pass 的 UBO：vec4 Params + vec4 Params2。</summary>
+    private const int BloomUniformBytes = 32;
 
     private readonly IGraphicsDevice device;
     private readonly IResourceLayout quadLayout;
     private readonly IResourceLayout frameLayout;
     private readonly IResourceLayout sampleLayout;
     private readonly IResourceLayout resolveSampleLayout;
-    private readonly IResourceLayout shadowLayout;
     private readonly ISampler shadowSampler;
+    private readonly IResourceLayout bloomParamsLayout;
+    private readonly IResourceLayout bloomSampleLayout;
+
+    // ---- Bloom（全屏后处理）----
+    private IShader bloomFragmentShader;
+    private IPipeline bloomPipeline;
+    private IRenderTarget bloomTargetA;
+    private IRenderTarget bloomTargetB;
+    private IResourceSet bloomSampleA;
+    private IResourceSet bloomSampleB;
+    private IResourceSet bloomExtractSet;
+    private IResourceSet bloomBlurHSet;
+    private IResourceSet bloomBlurVSet;
+    private IDeviceBuffer bloomExtractBuffer;
+    private IDeviceBuffer bloomBlurHBuffer;
+    private IDeviceBuffer bloomBlurVBuffer;
+    private uint bloomW;
+    private uint bloomH;
+
+    /// <summary>是否开启 Bloom（默认开启）。</summary>
+    public bool BloomEnabled { get; set; } = true;
+
+    /// <summary>Bloom 阈值：亮度超过它的像素才会溢光（0..1，默认 0.75）。</summary>
+    public float BloomThreshold { get; set; } = 0.75f;
+
+    /// <summary>Bloom 强度（默认 0.6）。</summary>
+    public float BloomIntensity { get; set; } = 0.6f;
 
     // ---- 阴影贴图 pass（首次需要时创建）----
     private IRenderTarget shadowTarget;
-    private IResourceSet shadowSet;
-    private IResourceSet shadowFallbackSet; // 还没启用阴影时 shader 也要绑一张
     private IDeviceBuffer shadowFrameBuffer;
     private IResourceSet shadowFrameSet;
     private IPipeline shadowPipeline;
@@ -89,7 +116,7 @@ public sealed class ScopeRenderer : IDisposable
     private readonly bool immediateMode;
 
     private readonly ScopeGeometryComposer composer = new();
-    private readonly Dictionary<(ITexture Texture, ITexture Normal), IResourceSet> textureSets = [];
+    private readonly Dictionary<(ITexture Texture, ITexture Normal, ITexture Shadow), IResourceSet> textureSets = [];
     private ITexture whiteTexture;
     private ITexture flatNormalTexture;
     private IResourceSet whiteTextureSet;
@@ -129,7 +156,9 @@ public sealed class ScopeRenderer : IDisposable
     // 只有 3D pass 与还原 pass 用它，提交结束就没人再读；所有槽位共用一份。
     // 槽位只各自保留「直通 alpha 结果」（要给主 UI 采样、要跨帧存活）。
     private IRenderTarget sceneTarget;
-    private IResourceSet sceneSampleSet;
+    private IResourceSet sceneBloomSampleSet; // 场景纹理 + Bloom 内部采样布局
+    private IResourceSet resolveSceneSet; // (场景, Bloom) 两采样器，还原 pass 用
+    private ITexture resolveSceneBloomTex;
     private uint sceneWidth;
     private uint sceneHeight;
     private IGraphicsFence sceneFence; // 上一次提交的 fence：它跑完（还原 pass 读完场景目标）前不能复用场景目标
@@ -203,6 +232,12 @@ public sealed class ScopeRenderer : IDisposable
                         Kind = ResourceKind.TextureSampler,
                         Stages = ShaderStage.Fragment,
                     },
+                    new()
+                    {
+                        Name = "ShadowMap",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
                 ],
             }
         );
@@ -216,6 +251,12 @@ public sealed class ScopeRenderer : IDisposable
                     new()
                     {
                         Name = "Scene",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "Bloom",
                         Kind = ResourceKind.TextureSampler,
                         Stages = ShaderStage.Fragment,
                     },
@@ -237,14 +278,30 @@ public sealed class ScopeRenderer : IDisposable
             }
         );
 
-        shadowLayout = factory.CreateResourceLayout(
+        bloomParamsLayout = factory.CreateResourceLayout(
             new ResourceLayoutCreateInfo
             {
                 Elements =
                 [
                     new()
                     {
-                        Name = "ShadowMap",
+                        Name = "BloomParams",
+                        Kind = ResourceKind.UniformBuffer,
+                        Stages = ShaderStage.Fragment,
+                        SizeInBytes = BloomUniformBytes,
+                    },
+                ],
+            }
+        );
+
+        bloomSampleLayout = factory.CreateResourceLayout(
+            new ResourceLayoutCreateInfo
+            {
+                Elements =
+                [
+                    new()
+                    {
+                        Name = "Bloom",
                         Kind = ResourceKind.TextureSampler,
                         Stages = ShaderStage.Fragment,
                     },
@@ -394,7 +451,8 @@ public sealed class ScopeRenderer : IDisposable
 
         // ---- 更新 UBO ----
         UpdateFrameUniform(slot, scope, camera, renderSize.X, renderSize.Y);
-        UpdateResolveUniform(slot, renderSize, new Vector2(outW, outH), rgssMode);
+        bool bloomOn = BloomEnabled;
+        UpdateResolveUniform(slot, renderSize, new Vector2(outW, outH), rgssMode, bloomOn);
 
         // ---- 录制 ----
         commandList ??= device.ResourceFactory.CreateCommandList("ScopeRenderer");
@@ -414,13 +472,17 @@ public sealed class ScopeRenderer : IDisposable
             DrawBatches(slot, opaquePipeline, composer.OpaqueBatches, renderSize);
             DrawBatches(slot, transparentPipeline, composer.TransparentBatches, renderSize);
 
+            // 1.5) Bloom：提取高亮（1/4 分辨率）→ 横向模糊 → 纵向模糊，结果在 bloomTargetA
+            if (bloomOn)
+                RecordBloomPasses(sceneW, sceneH);
+
             // 2) 还原 / 降采样 pass → 1× 的直通 alpha 目标
-            //    （RGSS 时同一遍里做旋转网格 4 点降采样）
+            //    （RGSS 时同一遍里做旋转网格 4 点降采样；Bloom 在这一遍里加回去）
             commandList.SetRenderTarget(slot.StraightTarget);
             commandList.ClearColorTarget(0, new RgbaFloat(0f, 0f, 0f, 0f));
             commandList.SetPipeline(unpremultiplyPipeline);
             commandList.SetViewport(0f, 0f, outW, outH);
-            commandList.SetGraphicsResourceSet(0, sceneSampleSet);
+            commandList.SetGraphicsResourceSet(0, GetResolveSceneSet(bloomOn));
             commandList.SetGraphicsResourceSet(1, slot.ResolveSet);
             commandList.SetVertexBuffer(0, fullscreenQuadBuffer);
             commandList.Draw(6, 1, 0, 0);
@@ -477,7 +539,13 @@ public sealed class ScopeRenderer : IDisposable
     }
 
     /// <summary>降采样 / 还原 pass 的参数：输出 uv → 场景纹理 uv 的缩放、每输出像素的步长、RGSS 开关。</summary>
-    private void UpdateResolveUniform(Slot slot, Vector2 renderSize, Vector2 outSize, bool rgss)
+    private void UpdateResolveUniform(
+        Slot slot,
+        Vector2 renderSize,
+        Vector2 outSize,
+        bool rgss,
+        bool bloomOn
+    )
     {
         float uvScaleX = renderSize.X / sceneWidth;
         float uvScaleY = renderSize.Y / sceneHeight;
@@ -491,6 +559,14 @@ public sealed class ScopeRenderer : IDisposable
         data[2] = stepX;
         data[3] = stepY;
         data[4] = rgss ? 1f : 0f;
+        data[5] = 0f;
+        data[6] = 0f;
+        data[7] = 0f;
+        // vec4 Bloom：x = 强度，y = 是否启用
+        data[8] = BloomIntensity;
+        data[9] = bloomOn ? 1f : 0f;
+        data[10] = 0f;
+        data[11] = 0f;
 
         slot.ResolveBuffer.Update(0, MemoryMarshal.AsBytes(data));
     }
@@ -502,14 +578,16 @@ public sealed class ScopeRenderer : IDisposable
     /// <summary>按批次绘制一段顶点：每批换一次贴图（set = 1），同贴图连续批次复用绑定。</summary>
     private void DrawBatches(Slot slot, IPipeline pipeline, IReadOnlyList<ScopeBatch> batches, Vector2 renderSize)
     {
+        ITexture currentShadowTex = shadowTarget != null && composer.HasShadowMap
+            ? shadowTarget.ColorTextures[0]
+            : whiteTexture;
         if (batches.Count == 0)
             return;
 
         commandList.SetPipeline(pipeline);
         commandList.SetViewport(0f, 0f, renderSize.X, renderSize.Y);
-        // set 1 = 帧 UBO；set 2 = 阴影贴图；set 0 = 贴图（采样器布局必须是第 3 个以外的最前——见布局顺序约定）
+        // set 1 = 帧 UBO；set 0 = 贴图 + 法线贴图 + 阴影贴图（同一布局里顺序绑定 0/1/2）
         commandList.SetGraphicsResourceSet(1, slot.FrameSet);
-        commandList.SetGraphicsResourceSet(2, shadowSet ?? shadowFallbackSet);
         commandList.SetVertexBuffer(0, slot.VertexBuffer);
 
         IResourceSet current = null;
@@ -520,7 +598,7 @@ public sealed class ScopeRenderer : IDisposable
             if (count <= 0)
                 continue;
 
-            var set = GetTextureSet(b.Texture, b.NormalTexture);
+            var set = GetTextureSet(b.Texture, b.NormalTexture, currentShadowTex);
             if (!ReferenceEquals(set, current))
             {
                 commandList.SetGraphicsResourceSet(0, set);
@@ -531,15 +609,20 @@ public sealed class ScopeRenderer : IDisposable
         }
     }
 
-    /// <summary>按（贴图, 法线贴图）取并缓存资源集；null 用 1x1 白 / 平坦法线纹理兜底。</summary>
-    private IResourceSet GetTextureSet(ITexture texture, ITexture normalTexture)
+    /// <summary>按（贴图, 法线贴图, 阴影贴图）取并缓存资源集；null 用 1x1 白 / 平坦法线纹理兜底。</summary>
+    private IResourceSet GetTextureSet(ITexture texture, ITexture normalTexture, ITexture shadowTexture)
     {
         var tex = texture ?? whiteTexture;
         var nrm = normalTexture ?? flatNormalTexture;
-        if (ReferenceEquals(tex, whiteTexture) && ReferenceEquals(nrm, flatNormalTexture))
+        var shadow = shadowTexture ?? whiteTexture;
+        if (
+            ReferenceEquals(tex, whiteTexture)
+            && ReferenceEquals(nrm, flatNormalTexture)
+            && ReferenceEquals(shadow, whiteTexture)
+        )
             return whiteTextureSet;
 
-        var key = (tex, nrm);
+        var key = (tex, nrm, shadow);
         if (textureSets.TryGetValue(key, out var set))
             return set;
 
@@ -551,6 +634,7 @@ public sealed class ScopeRenderer : IDisposable
                 [
                     ResourceBinding.FromTextureSampler(tex),
                     ResourceBinding.FromTextureSampler(nrm),
+                    ResourceBinding.FromTextureSampler(shadow, shadowSampler),
                 ],
             }
         );
@@ -650,11 +734,11 @@ public sealed class ScopeRenderer : IDisposable
                 DepthFormat = depthFormat,
             }
         );
-        sceneSampleSet = factory.CreateResourceSet(
+        sceneBloomSampleSet = factory.CreateResourceSet(
             new ResourceSetCreateInfo
             {
-                Layout = resolveSampleLayout,
-                Texture = sceneTarget.ColorTextures[0],
+                Layout = bloomSampleLayout,
+                Bindings = [ResourceBinding.FromTextureSampler(sceneTarget.ColorTextures[0])],
             }
         );
     }
@@ -735,6 +819,12 @@ public sealed class ScopeRenderer : IDisposable
                     new()
                     {
                         Name = "Texture",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "NormalTexture",
                         Kind = ResourceKind.TextureSampler,
                         Stages = ShaderStage.Fragment,
                     },
@@ -897,7 +987,7 @@ public sealed class ScopeRenderer : IDisposable
             new PipelineCreateInfo
             {
                 Mode = MeshDescription(BlendStateDescription.SingleDisabled, depthOpaque),
-                ResourceLayouts = [sampleLayout, frameLayout, shadowLayout],
+                ResourceLayouts = [sampleLayout, frameLayout],
             }
         );
 
@@ -905,7 +995,7 @@ public sealed class ScopeRenderer : IDisposable
             new PipelineCreateInfo
             {
                 Mode = MeshDescription(premultipliedBlend, depthTransparent),
-                ResourceLayouts = [sampleLayout, frameLayout, shadowLayout],
+                ResourceLayouts = [sampleLayout, frameLayout],
             }
         );
 
@@ -922,15 +1012,6 @@ public sealed class ScopeRenderer : IDisposable
             }
         );
         whiteTexture.Update(new byte[] { 255, 255, 255, 255 });
-
-        // 还没启用阴影时的兜底资源集（shader 里总是声明了 _shadowMap 采样器）
-        shadowFallbackSet = factory.CreateResourceSet(
-            new ResourceSetCreateInfo
-            {
-                Layout = shadowLayout,
-                Bindings = [ResourceBinding.FromTextureSampler(whiteTexture, shadowSampler)],
-            }
-        );
 
         // 1x1 平坦法线纹理：切线空间 (0, 0, 1) 编码成 (128, 128, 255)
         flatNormalTexture = factory.CreateTexture(
@@ -954,6 +1035,7 @@ public sealed class ScopeRenderer : IDisposable
                 [
                     ResourceBinding.FromTextureSampler(whiteTexture),
                     ResourceBinding.FromTextureSampler(flatNormalTexture),
+                    ResourceBinding.FromTextureSampler(whiteTexture, shadowSampler),
                 ],
             }
         );
@@ -988,6 +1070,85 @@ public sealed class ScopeRenderer : IDisposable
                 ResourceLayouts = [resolveSampleLayout, resolveLayout],
             }
         );
+
+        // ---- Bloom 管线与参数 ----
+        var bloomHintLayout = factory.CreateResourceLayout(
+            new ResourceLayoutCreateInfo
+            {
+                Elements =
+                [
+                    new()
+                    {
+                        Name = "Bloom",
+                        Kind = ResourceKind.TextureSampler,
+                        Stages = ShaderStage.Fragment,
+                    },
+                    new()
+                    {
+                        Name = "BloomParams",
+                        Kind = ResourceKind.UniformBuffer,
+                        Stages = ShaderStage.Fragment,
+                        SizeInBytes = BloomUniformBytes,
+                    },
+                ],
+            }
+        );
+        bloomFragmentShader = factory.CreateShader(
+            new ShaderCreateInfo
+            {
+                Stage = ShaderStage.Fragment,
+                Bytes = Encoding.UTF8.GetBytes(BloomFragmentCode),
+                EntryPoint = "main",
+                ResourceLayout = bloomHintLayout,
+            }
+        );
+        bloomPipeline = factory.CreatePipeline(
+            new PipelineCreateInfo
+            {
+                Mode = new GraphicsDescription
+                {
+                    RasterizerState = unpremultiplyRasterizer,
+                    PrimitiveTopology = PrimitiveTopology.TriangleList,
+                    ShaderSet = new()
+                    {
+                        VertexLayouts = [fullscreenLayout],
+                        Shaders = [fullscreenVertexShader, bloomFragmentShader],
+                    },
+                    Outputs = sceneTarget.OutputFormat,
+                    BlendState = BlendStateDescription.SingleDisabled,
+                    DepthStencilState = DepthStencilStateDescription.Disabled,
+                },
+                ResourceLayouts = [bloomSampleLayout, bloomParamsLayout],
+            }
+        );
+
+        IDeviceBuffer MakeBloomBuffer()
+        {
+            var buffer = factory.CreateBuffer(
+                new BufferCreateInfo
+                {
+                    SizeInBytes = BloomUniformBytes,
+                    Usage = BufferUsage.Uniform | BufferUsage.Dynamic,
+                }
+            );
+            return buffer;
+        }
+
+        IResourceSet MakeBloomParamSet(IDeviceBuffer buffer) =>
+            factory.CreateResourceSet(
+                new ResourceSetCreateInfo
+                {
+                    Layout = bloomParamsLayout,
+                    Bindings = [ResourceBinding.FromBuffer(buffer)],
+                }
+            );
+
+        bloomExtractBuffer = MakeBloomBuffer();
+        bloomBlurHBuffer = MakeBloomBuffer();
+        bloomBlurVBuffer = MakeBloomBuffer();
+        bloomExtractSet = MakeBloomParamSet(bloomExtractBuffer);
+        bloomBlurHSet = MakeBloomParamSet(bloomBlurHBuffer);
+        bloomBlurVSet = MakeBloomParamSet(bloomBlurVBuffer);
 
         // 全屏四边形：顶点固定，只上传一次
         fullscreenQuadBuffer = factory.CreateBuffer(
@@ -1110,6 +1271,141 @@ public sealed class ScopeRenderer : IDisposable
 
     #endregion
 
+    #region Bloom
+
+    /// <summary>确保 Bloom 的 1/4 分辨率目标（A/B 乒乓）与采样集就绪。</summary>
+    private void EnsureBloomTargets(uint srcW, uint srcH)
+    {
+        uint w = Math.Max(1u, srcW / 4u);
+        uint h = Math.Max(1u, srcH / 4u);
+        if (bloomTargetA != null && bloomW == w && bloomH == h)
+            return;
+
+        Release(bloomSampleA);
+        Release(bloomSampleB);
+        Release(bloomTargetA);
+        Release(bloomTargetB);
+        bloomSampleA = null;
+        bloomSampleB = null;
+        bloomTargetA = null;
+        bloomTargetB = null;
+
+        bloomW = w;
+        bloomH = h;
+
+        var factory = device.ResourceFactory;
+        bloomTargetA = factory.CreateRenderTarget(
+            new RenderTargetCreateInfo
+            {
+                Width = w,
+                Height = h,
+                ColorFormats = [PixelFormat.R8G8B8A8UNorm],
+            }
+        );
+        bloomTargetB = factory.CreateRenderTarget(
+            new RenderTargetCreateInfo
+            {
+                Width = w,
+                Height = h,
+                ColorFormats = [PixelFormat.R8G8B8A8UNorm],
+            }
+        );
+        bloomSampleA = factory.CreateResourceSet(
+            new ResourceSetCreateInfo
+            {
+                Layout = bloomSampleLayout,
+                Bindings =
+                [
+                    ResourceBinding.FromTextureSampler(bloomTargetA.ColorTextures[0]),
+                ],
+            }
+        );
+        bloomSampleB = factory.CreateResourceSet(
+            new ResourceSetCreateInfo
+            {
+                Layout = bloomSampleLayout,
+                Bindings =
+                [
+                    ResourceBinding.FromTextureSampler(bloomTargetB.ColorTextures[0]),
+                ],
+            }
+        );
+    }
+
+    /// <summary>还原 pass 的 (场景, Bloom) 采样集（Bloom 关闭/目标重建时跟着换）。</summary>
+    private IResourceSet GetResolveSceneSet(bool bloomOn)
+    {
+        ITexture bloomTex = bloomOn ? bloomTargetA.ColorTextures[0] : whiteTexture;
+        if (resolveSceneSet != null && ReferenceEquals(resolveSceneBloomTex, bloomTex))
+            return resolveSceneSet;
+
+        Release(resolveSceneSet);
+        resolveSceneSet = device.ResourceFactory.CreateResourceSet(
+            new ResourceSetCreateInfo
+            {
+                Layout = resolveSampleLayout,
+                Bindings =
+                [
+                    ResourceBinding.FromTextureSampler(sceneTarget.ColorTextures[0]),
+                    ResourceBinding.FromTextureSampler(bloomTex),
+                ],
+            }
+        );
+        resolveSceneBloomTex = bloomTex;
+        return resolveSceneSet;
+    }
+
+    /// <summary>把 Bloom 参数写进对应 pass 的 UBO（mode 0=提取，1=横模糊，2=纵模糊）。</summary>
+    private static void UpdateBloomUniform(
+        IDeviceBuffer buffer,
+        float mode,
+        float threshold,
+        float texelX,
+        float texelY
+    )
+    {
+        Span<float> data = stackalloc float[BloomUniformBytes / 4];
+        data[0] = mode;
+        data[1] = threshold;
+        data[2] = texelX;
+        data[3] = texelY;
+        buffer.Update(0, MemoryMarshal.AsBytes(data));
+    }
+
+    private void DrawFullscreenBlit(
+        IRenderTarget target,
+        uint w,
+        uint h,
+        IResourceSet textureSet,
+        IResourceSet paramSet
+    )
+    {
+        commandList.SetRenderTarget(target);
+        commandList.SetPipeline(bloomPipeline);
+        commandList.SetViewport(0f, 0f, w, h);
+        commandList.SetGraphicsResourceSet(0, textureSet);
+        commandList.SetGraphicsResourceSet(1, paramSet);
+        commandList.SetVertexBuffer(0, fullscreenQuadBuffer);
+        commandList.Draw(6, 1, 0, 0);
+    }
+
+    /// <summary>录制 Bloom 的三个全屏 pass：提取高亮 → 横模糊 → 纵模糊（最终结果在 bloomTargetA）。</summary>
+    private void RecordBloomPasses(uint sceneW, uint sceneH)
+    {
+        EnsureBloomTargets(sceneW, sceneH);
+
+        UpdateBloomUniform(bloomExtractBuffer, 0f, BloomThreshold, 1f / sceneW, 1f / sceneH);
+        DrawFullscreenBlit(bloomTargetA, bloomW, bloomH, sceneBloomSampleSet, bloomExtractSet);
+
+        UpdateBloomUniform(bloomBlurHBuffer, 1f, 0f, 1f / bloomW, 0f);
+        DrawFullscreenBlit(bloomTargetB, bloomW, bloomH, bloomSampleA, bloomBlurHSet);
+
+        UpdateBloomUniform(bloomBlurVBuffer, 2f, 0f, 0f, 1f / bloomH);
+        DrawFullscreenBlit(bloomTargetA, bloomW, bloomH, bloomSampleB, bloomBlurVSet);
+    }
+
+    #endregion
+
     #region 阴影贴图
 
     /// <summary>首次需要阴影时创建：阴影目标（RGBA8 打包深度）、管线、UBO、资源集。</summary>
@@ -1128,20 +1424,6 @@ public sealed class ScopeRenderer : IDisposable
                 ColorFormats = [PixelFormat.R8G8B8A8UNorm],
             }
         );
-        shadowSet = factory.CreateResourceSet(
-            new ResourceSetCreateInfo
-            {
-                Layout = shadowLayout,
-                Bindings =
-                [
-                    ResourceBinding.FromTextureSampler(
-                        shadowTarget.ColorTextures[0],
-                        shadowSampler
-                    ),
-                ],
-            }
-        );
-
         shadowFrameBuffer = factory.CreateBuffer(
             new BufferCreateInfo
             {
@@ -1312,9 +1594,12 @@ public sealed class ScopeRenderer : IDisposable
             Release(slot.VertexBuffer);
         }
 
-        Release(sceneSampleSet);
+        Release(sceneBloomSampleSet);
+        Release(resolveSceneSet);
+        sceneBloomSampleSet = null;
+        resolveSceneSet = null;
+        resolveSceneBloomTex = null;
         Release(sceneTarget);
-        sceneSampleSet = null;
         sceneTarget = null;
         sceneWidth = 0;
         sceneHeight = 0;
@@ -1350,16 +1635,39 @@ public sealed class ScopeRenderer : IDisposable
         foreach (var set in textureSets.Values)
             Release(set);
         textureSets.Clear();
-        Release(shadowSet);
-        Release(shadowFallbackSet);
+        Release(bloomSampleA);
+        Release(bloomSampleB);
+        Release(bloomTargetA);
+        Release(bloomTargetB);
+        Release(bloomExtractSet);
+        Release(bloomBlurHSet);
+        Release(bloomBlurVSet);
+        Release(bloomExtractBuffer);
+        Release(bloomBlurHBuffer);
+        Release(bloomBlurVBuffer);
+        Release(bloomPipeline);
+        Release(bloomFragmentShader);
+        bloomSampleA = null;
+        bloomSampleB = null;
+        bloomTargetA = null;
+        bloomTargetB = null;
+        bloomExtractSet = null;
+        bloomBlurHSet = null;
+        bloomBlurVSet = null;
+        bloomExtractBuffer = null;
+        bloomBlurHBuffer = null;
+        bloomBlurVBuffer = null;
+        bloomPipeline = null;
+        bloomFragmentShader = null;
+        bloomW = 0;
+        bloomH = 0;
+
         Release(shadowFrameSet);
         Release(shadowFrameBuffer);
         Release(shadowTarget);
         Release(shadowPipeline);
         Release(shadowVertexShader);
         Release(shadowFragmentShader);
-        shadowSet = null;
-        shadowFallbackSet = null;
         shadowFrameSet = null;
         shadowFrameBuffer = null;
         shadowTarget = null;
@@ -1388,8 +1696,9 @@ public sealed class ScopeRenderer : IDisposable
         Release(meshVertexShader);
         Release(sampleLayout);
         Release(resolveSampleLayout);
-        Release(shadowLayout);
         Release(shadowSampler);
+        Release(bloomParamsLayout);
+        Release(bloomSampleLayout);
         Release(resolveLayout);
         Release(resolveShaderHintLayout);
         Release(frameLayout);
@@ -1460,8 +1769,7 @@ layout(location = 0) out vec4 fsout_Color;
 // set = 0：贴图 + 法线贴图（没贴图时绑 1x1 白纹理 / 平坦法线纹理）
 layout(set = 0, binding = 0) uniform sampler2D _texture;
 layout(set = 0, binding = 1) uniform sampler2D _normalTexture;
-
-layout(set = 2, binding = 0) uniform sampler2D _shadowMap;
+layout(set = 0, binding = 2) uniform sampler2D _shadowMap;
 
 layout(set = 1, binding = 0, std140) uniform Frame
 {
@@ -1620,11 +1928,13 @@ layout(location = 0) in vec2 fsin_UV;
 layout(location = 0) out vec4 fsout_Color;
 
 layout(set = 0, binding = 0) uniform sampler2D _texture;
+layout(set = 0, binding = 1) uniform sampler2D _bloom;
 
 layout(set = 1, binding = 0, std140) uniform Resolve
 {
     vec4 UvScaleAndStep; // xy = 输出 uv → 场景纹理 uv 的缩放，zw = 一个输出像素在场景纹理 uv 里的步长
     vec4 Params;         // x = 模式（0 = 单点，1 = RGSS 4 点）
+    vec4 Bloom;          // x = 强度，y = 是否启用
 };
 
 // 预乘 → 直通：UI 主 pass 是 SrcAlpha 直通混合，拿到预乘纹理会被乘两次而发暗。
@@ -1639,26 +1949,70 @@ void main()
 {
     vec2 uv = fsin_UV * UvScaleAndStep.xy;
 
+    vec4 c;
     if (Params.x < 0.5)
     {
-        fsout_Color = Unpremultiply(texture(_texture, uv));
+        c = Unpremultiply(texture(_texture, uv));
+    }
+    else
+    {
+        // RGSS：旋转网格 4 样本。偏移以「输出像素」为单位，乘步长换算到场景纹理 uv。
+        // 先在预乘空间求平均（alpha 加权正确），最后再还原成直通 alpha。
+        vec2 step = UvScaleAndStep.zw;
+        vec4 sum = texture(_texture, uv + vec2( 0.375,  0.125) * step);
+        sum += texture(_texture, uv + vec2(-0.125,  0.375) * step);
+        sum += texture(_texture, uv + vec2(-0.375, -0.125) * step);
+        sum += texture(_texture, uv + vec2( 0.125, -0.375) * step);
+        c = Unpremultiply(sum * 0.25);
+    }
+
+    // Bloom：直通颜色空间里加回溢光（超出 1 的截到 1，保持 LDR 直通输出）
+    if (Bloom.y > 0.5)
+        c.rgb += texture(_bloom, fsin_UV).rgb * Bloom.x;
+    fsout_Color = vec4(min(c.rgb, vec3(1.0)), c.a);
+}";
+
+    private const string BloomFragmentCode =
+        @"
+#version 450
+layout(location = 0) in vec2 fsin_UV;
+layout(location = 0) out vec4 fsout_Color;
+
+layout(set = 0, binding = 0) uniform sampler2D _texture;
+
+layout(set = 1, binding = 0, std140) uniform BloomParams
+{
+    vec4 Params; // x = 模式（0 = 提取高亮，1 = 横向模糊，2 = 纵向模糊）, y = 阈值, z/w = 采样步长(texel)
+    vec4 Params2;
+};
+
+void main()
+{
+    vec2 uv = fsin_UV;
+    if (Params.x < 0.5)
+    {
+        // 提取高亮：只有超过阈值的部分进入 bloom（软膝）
+        vec3 c = texture(_texture, uv).rgb;
+        float lum = max(c.r, max(c.g, c.b));
+        float k = max(lum - Params.y, 0.0) / max(lum, 1e-4);
+        fsout_Color = vec4(c * k, 1.0);
         return;
     }
 
-    // RGSS：旋转网格 4 样本。偏移以「输出像素」为单位，乘步长换算到场景纹理 uv。
-    // 先在预乘空间求平均（alpha 加权正确），最后再还原成直通 alpha。
-    vec2 step = UvScaleAndStep.zw;
-    vec4 sum = texture(_texture, uv + vec2( 0.375,  0.125) * step);
-    sum += texture(_texture, uv + vec2(-0.125,  0.375) * step);
-    sum += texture(_texture, uv + vec2(-0.375, -0.125) * step);
-    sum += texture(_texture, uv + vec2( 0.125, -0.375) * step);
-    fsout_Color = Unpremultiply(sum * 0.25);
+    // 可分离 9 抽头高斯（线性采样合并权重 → 5 次采样）
+    vec2 dir = vec2(Params.z, Params.w);
+    vec3 sum = texture(_texture, uv).rgb * 0.227027;
+    sum += (texture(_texture, uv + dir * 1.3846).rgb + texture(_texture, uv - dir * 1.3846).rgb) * 0.316216;
+    sum += (texture(_texture, uv + dir * 3.2308).rgb + texture(_texture, uv - dir * 3.2308).rgb) * 0.070270;
+    fsout_Color = vec4(sum, 1.0);
 }";
 
     private const string ShadowVertexCode =
         @"
 #version 450
 layout(location = 0) in vec3 Position;
+
+layout(location = 0) out float fsin_Depth;
 
 layout(set = 0, binding = 0, std140) uniform Frame
 {
@@ -1667,18 +2021,23 @@ layout(set = 0, binding = 0, std140) uniform Frame
 
 void main()
 {
-    gl_Position = ViewProj * vec4(Position, 1.0);
+    vec4 clip = ViewProj * vec4(Position, 1.0);
+    gl_Position = clip;
+    // 正交投影 w = 1，clip.z 已经是 0..1 的深度；用 varying 传（没有深度附件时
+    // gl_FragCoord.z 不可靠）
+    fsin_Depth = clip.z;
 }";
 
     private const string ShadowFragmentCode =
         @"
 #version 450
+layout(location = 0) in float fsin_Depth;
 layout(location = 0) out vec4 fsout_Color;
 
 // 深度打包进颜色（24 位）：R 高 8 位、G 中 8 位、B 低 8 位
 void main()
 {
-    float d = clamp(gl_FragCoord.z, 0.0, 1.0);
+    float d = clamp(fsin_Depth, 0.0, 1.0);
     float v = floor(d * 16777215.0 + 0.5);
     float r = floor(v / 65536.0);
     v -= r * 65536.0;
