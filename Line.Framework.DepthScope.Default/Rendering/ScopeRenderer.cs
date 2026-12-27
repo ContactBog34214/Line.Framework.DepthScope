@@ -106,6 +106,12 @@ public sealed class ScopeRenderer : IDisposable
     public bool SsaoEnabled { get; set; } = true;
 
     /// <summary>SSAO 采样半径（世界单位，默认 70）。</summary>
+    /// <summary>
+    /// 阴影法线偏移（世界单位，默认 1.5）：采样阴影前把点沿几何法线外推一点，
+    /// 消除斜面对光时的自阴影粉刺（大三角形上会出现半面变暗/斜条纹）。
+    /// </summary>
+    public float ShadowNormalBias { get; set; } = 1.5f;
+
     public float SsaoRadius { get; set; } = 32f;
 
     /// <summary>SSAO 深度偏移（世界单位，默认 3）。</summary>
@@ -1599,9 +1605,9 @@ public sealed class ScopeRenderer : IDisposable
             data[103] = 1f / ShadowMapSize;
         }
 
-        // 深度附件用的远裁剪面（线性深度归一化除数）
+        // 深度附件用的远裁剪面（线性深度归一化除数）；DepthInfo.y = 阴影法线偏移（世界单位）
         data[104] = MathF.Max(camera.Far.Value, 1e-3f);
-        data[105] = 0f;
+        data[105] = ShadowNormalBias;
         data[106] = 0f;
         data[107] = 0f;
 
@@ -2627,7 +2633,10 @@ void main()
         float shadow = 1.0;
         if (ShadowParams.x > 0.5 && i == int(ShadowParams.z + 0.5))
         {
-            vec4 sp = ShadowMatrix * vec4(fsin_Pos, 1.0);
+            // 沿几何法线外推一点再比深度：消除斜面对光时的自阴影粉刺
+            vec3 geomN = fsin_Normal / nLen;
+            vec3 spPos = fsin_Pos + geomN * DepthInfo.y;
+            vec4 sp = ShadowMatrix * vec4(spPos, 1.0);
             shadow = SampleShadow(sp.xyz);
         }
 
