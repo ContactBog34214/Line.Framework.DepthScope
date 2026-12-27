@@ -70,8 +70,13 @@ ScopeObject（抽象：Position/Rotation/Scale/Visible/Opacity/Material …）
 
 ## 6. 线程与焦点
 
-- 渲染资源只在渲染线程（`Submit` 所在线程）惰性创建；`ScopeView.Compose` 里驱动渲染与合成。
-- `ScopeScreen.HitTest` 读渲染线程在 `Render()` 末尾生成的不可变命中快照（输入线程不碰 UI 树）；
+- 场景 / UI 受管状态由框架共享门（`FrameworkSync.Gate`）保护：树增删、属性读写、内容缓存、
+  `Layout`、`TryPick`、`ScopeGeometryComposer.Compose`、`ScopeInputManager.Dispatch`、
+  `ScopeView.Compose`、`ScopeScreen.Render`、`ScopeRenderer.Submit`/`Dispose` 可跨线程调用并在门上串行；
+  集合读取返回快照，内容缓存以不可变快照发布。
+- GPU 资源仍归设备/渲染线程：`ScopeView.Compose`/`ScopeRenderer.Submit` 发 GPU 命令，
+  `ScopeScreen.Render` 创建离屏目标，这些入口仍需在渲染线程调用（详见 wiki Thread Safety）。
+- `ScopeScreen.HitTest` 读渲染线程在 `Render()` 末尾生成的不可变命中快照；
 - 点击聚焦用 `UIRootContainer.RequestFocus`（线程安全队列），失焦清内部 UI 焦点延迟到 `Render()` 开头。
 - 焦点丢失（`WhenFocusLost`）清空 `ScopeScreen` 内部 UI 位置焦点 → `UIInput.FocusedInput` 清空 →
   `UIModule` 下帧关掉窗口文本输入（输入法）。

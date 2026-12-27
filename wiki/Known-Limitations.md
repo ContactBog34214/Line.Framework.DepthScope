@@ -2,8 +2,10 @@
 
 ## Scene and objects
 
-- Scene mutations are not thread-safe: keep object/material/camera updates on the
-  render thread (same rule as the UI tree).
+- Scene mutations are guarded by the framework synchronization gate: per-object
+  getters return snapshots and traversals (`Layout`, `TryPick`, `Compose`,
+  `ScopeRenderer.Submit`) are serialized, so they can be called from any thread.
+  This trades some parallelism for deterministic correctness.
 - Transform supports translation, Euler rotation and scale only (no shear); Euler
   order is fixed to `X → Y → Z`.
 - Default picking uses the local AABB derived from cached vertices. That is exact

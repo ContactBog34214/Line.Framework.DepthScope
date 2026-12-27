@@ -153,13 +153,22 @@ camera-relative matrix. Sampling uses `ShadowNormalBias` along the geometric nor
 
 ## Threading and focus
 
-- Render-thread owned data: UI tree, GPU resources, scene mutations from the
-  example. Scene objects are not locked; `ScopeView.Compose` runs on the render
-  thread and reads version numbers.
+- Scene/UI managed state is protected by the framework shared gate
+  (`FrameworkSync.Gate`): tree mutations, property setters/getters, content
+  caches, `Layout`, `TryPick`, `ScopeGeometryComposer.Compose`,
+  `ScopeInputManager.Dispatch`, `ScopeView.Compose`, `ScopeScreen.Render` and
+  `ScopeRenderer.Submit`/`Dispose` can be called from any thread and serialize on
+  the gate. See [Thread Safety](Thread-Safety).
+- Public collection getters (`Children`, `Focus`, `Lights`, batches, vertex
+  spans) return point-in-time snapshots; scene content is published as immutable
+  snapshots, so readers never see a half-rebuilt mesh.
+- GPU resources still belong to the device/render thread: `ScopeView.Compose` /
+  `ScopeRenderer.Submit` issue GPU commands and `ScopeScreen.Render` creates
+  offscreen targets, so those entry points should stay on the render thread.
 - `ScopeScreen.HitTest` reads the immutable hit snapshot built at the end of
-  `Render()`; input threads never touch the UI tree.
-- Click focus uses the `UIRootContainer.RequestFocus` thread-safe queue; inner UI
-  focus clearing after focus loss is deferred to the start of `Render()`.
+  `Render()` (the access itself is also synchronized).
+- Click focus uses the `UIRootContainer.RequestFocus` queue; inner UI focus
+  clearing after focus loss is deferred to the start of `Render()`.
 - `WhenFocusLost` clears the `ScopeScreen` inner UI position focus →
   `UIInput.FocusedInput` is cleared → the `UIModule` turns off window text
   input/IME on the next frame.

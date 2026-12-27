@@ -122,6 +122,13 @@ type and returns `false`; the object decides whether to skip rendering.
 - `HitTestFilter` (on `Scope`) and `ScopeObject.HitTest` add candidate rejection rules.
   See [Input](Input).
 
+## Threading
+
+Scene object properties, contexts, tree mutation, layout and picking are
+synchronized by the framework shared gate, and collection/content reads return
+snapshots — see [Thread Safety](Thread-Safety). GPU presentation still belongs on
+the render thread.
+
 ## Next
 
 - [Objects](Objects) — built-in geometry and custom objects.

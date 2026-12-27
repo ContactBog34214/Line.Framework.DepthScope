@@ -16,4 +16,5 @@
 
 **Internals**
 - [Architecture](Architecture)
+- [Thread Safety](Thread-Safety)
 - [Known Limitations](Known-Limitations)

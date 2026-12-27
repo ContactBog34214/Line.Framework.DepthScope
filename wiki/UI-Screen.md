@@ -53,10 +53,9 @@ screen.Render();
 - **Context**: `Render()` uses `Scope.BoundContext` if present, otherwise the
   rendering view's UI context (`ScopeBuildContext.ViewContext`). If neither exists
   (for example before the first view compose), it skips rendering and logs once.
-- **Rendering**: `Render()` is **render-thread only**. It builds the UI tree,
-  renders it with `UIRendererModule.Render(root, target)` into an offscreen target
-  whose colour format matches the UI renderer's swapchain format, and assigns the
-  target texture to the screen material.
+- **Rendering**: `Render()` performs GPU work (offscreen target creation and
+  `UIRendererModule.Render(root, target)`), so call it on the **render thread**.
+  Its managed UI state is synchronized, but GPU resources remain thread-affine.
 - **Invalidation**: updating the UI texture does not itself bump `Scope.Version`;
   call `scope.Invalidate()` after `Render()` (or let any scene animation bump the
   version, as the example's rotating screen does) so the `ScopeView` re-renders.

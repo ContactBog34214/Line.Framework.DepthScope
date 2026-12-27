@@ -22,8 +22,9 @@ next to the framework repository; the project reference is used when
 
 Everything GPU-related — the UI tree, the `Scope` scene and the `ScopeView` — is
 created on the render thread (`gpuModule.OnGpuThread` / `ui.OnRender`). `Scope`
-itself is plain data, but it is not internally locked, so keep scene mutations on
-the render thread like UI mutations.
+and the UI tree are internally synchronized, so scene/UI state can be mutated or
+queried from any thread; keep GPU-touching work (composition, `ScopeView`,
+`ScopeScreen.Render`) on the render thread. See [Thread Safety](Thread-Safety).
 
 ```csharp
 using System.Numerics;

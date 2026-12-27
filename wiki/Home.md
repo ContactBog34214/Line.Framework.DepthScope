@@ -10,13 +10,14 @@ The wiki is organised from the outside in:
 2. **Scene** — the scene tree, transforms, contexts, objects, materials, lights and camera.
 3. **Rendering** — `ScopeView`, the deferred pipeline, post-processing, clipping, UI screens.
 4. **Input** — picking, focus and 3D object handlers.
-5. **Internals** — project layering, geometry pipeline, threading and known limitations.
+5. **Internals** — project layering, geometry pipeline, thread safety and known limitations.
 
 ## Start here
 
 - [Your First Project](Your-First-Project)
 - [Scene Graph](Scene-Graph)
 - [Rendering](Rendering)
+- [Thread Safety](Thread-Safety)
 
 ## Repository layout
 
@@ -38,6 +39,7 @@ default geometry and default handlers live in the Default project.
 - 3D clipping (`ClipChildren`, `ClipBackFaces`) and render distance with fade: done
 - 3D picking, focus chain, 3D mouse / touch / keyboard handlers: done
 - `ScopeScreen` (2D UI inside 3D, with input forwarding): done
+- Shared scene/UI state synchronized for cross-thread use (see [Thread Safety](Thread-Safety))
 - Point-light shadows: not implemented
 
 See [Known Limitations](Known-Limitations) for the full list.
