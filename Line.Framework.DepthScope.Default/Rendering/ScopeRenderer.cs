@@ -2993,6 +2993,11 @@ layout(set = 1, binding = 0, std140) uniform Frame
     mat4 ShadowMatrix;
     vec4 ShadowParams;
     vec4 DepthInfo;
+    mat4 InvViewProj;
+    vec4 ProjInfo;
+    vec4 ScreenInfo;
+    vec4 RenderInfo;
+    vec4 CameraFwd;  // xyz = 相机朝向：视线深度 = dot(相机相对位置, 朝向)
 };
 
 vec3 PackDepth01(float d)
@@ -3016,7 +3021,7 @@ void main()
     {
         fsout_Albedo = vec4(base, 0.0);
         fsout_Normal = vec4(0.5, 0.5, 1.0, 0.0);
-        fsout_Depth = vec4(PackDepth01(fsin_Pos.z / max(DepthInfo.x, 1e-3)), 0.0);
+        fsout_Depth = vec4(PackDepth01(dot(fsin_Pos, CameraFwd.xyz) / max(DepthInfo.x, 1e-3)), 0.0);
         return;
     }
 
@@ -3047,7 +3052,9 @@ void main()
     fsout_Albedo = vec4(base, metallic);
     fsout_Normal = vec4(N * 0.5 + 0.5, roughness);
     float reflectivity = clamp((1.0 - roughness) * mix(0.45, 1.0, metallic), 0.0, 1.0);
-    fsout_Depth = vec4(PackDepth01(fsin_Pos.z / max(DepthInfo.x, 1e-3)), reflectivity);
+    // 存「沿相机朝向的视线深度」（不是世界 z）：延迟光照 / SSAO / SSR 的重建公式
+    // 都假设线性深度是视图空间 z；相机一转世界 z 就不等于视线深度了
+    fsout_Depth = vec4(PackDepth01(dot(fsin_Pos, CameraFwd.xyz) / max(DepthInfo.x, 1e-3)), reflectivity);
 }";
 
     private const string DeferredLightFragmentCode =
