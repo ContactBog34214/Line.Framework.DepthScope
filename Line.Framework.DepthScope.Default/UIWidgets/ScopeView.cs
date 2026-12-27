@@ -36,6 +36,8 @@ public sealed class ScopeView : UIContainer
     private ScopeCamera camera;
     private InputManager inputSource;
     private float resolutionScale = 1f;
+    private float renderDistance = 0f;
+    private float lastRenderDistance = float.NaN;
     private bool rgss;
     private bool asyncRender = true;
     private bool continuous;
@@ -99,6 +101,26 @@ public sealed class ScopeView : UIContainer
     /// 渲染分辨率取「较长边 × 倍数（向上取整）」，另一边按原宽高比（向上取整）。
     /// 是否用 RGSS 见 <see cref="RGSS"/>。
     /// </summary>
+    /// <summary>
+    /// 渲染视距（世界单位；&lt;= 0 = 不限制，默认）。
+    /// <para>
+    /// 超过视距的几何会被裁掉：CPU 侧中心点超出视距的块不产出顶点，
+    /// GPU 侧远裁剪面也同步裁到该距离（横跨视距边界的三角形被裁断）。
+    /// </para>
+    /// </summary>
+    public float RenderDistance
+    {
+        get => renderDistance;
+        set
+        {
+            float v = MathF.Max(value, 0f);
+            if (renderDistance == v)
+                return;
+            renderDistance = v;
+            dirty = true;
+        }
+    }
+
     public float ResolutionScale
     {
         get => resolutionScale;
@@ -261,6 +283,8 @@ public sealed class ScopeView : UIContainer
             return true;
         if (lastResolutionScale != resolutionScale)
             return true;
+        if (lastRenderDistance != renderDistance)
+            return true;
         if (lastScopeVersion != scope.Version)
             return true;
         if (lastCameraVersion != cam.Version)
@@ -290,7 +314,8 @@ public sealed class ScopeView : UIContainer
                 resolutionScale,
                 rgss,
                 scale,
-                Context
+                Context,
+                renderDistance
             )
         )
             return;
@@ -299,6 +324,7 @@ public sealed class ScopeView : UIContainer
         lastCameraVersion = cam.Version;
         lastPixelSize = pixelSize;
         lastResolutionScale = resolutionScale;
+        lastRenderDistance = renderDistance;
         lastViewContext = Context;
         dirty = false;
     }

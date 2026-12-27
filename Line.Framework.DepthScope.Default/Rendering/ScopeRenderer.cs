@@ -608,7 +608,8 @@ public sealed class ScopeRenderer : IDisposable
         float resolution,
         bool rgss = false,
         float viewScale = 1f,
-        UIContext viewContext = null
+        UIContext viewContext = null,
+        float renderDistance = 0f
     )
     {
         ArgumentNullException.ThrowIfNull(scope);
@@ -668,7 +669,12 @@ public sealed class ScopeRenderer : IDisposable
 
         // ---- CPU 侧合并（本地顶点 → 世界空间，材质色/不透明度烘进顶点色） ----
         // 传给对象的呈现上下文：View 的缩放 + View 实际渲染像素尺寸 + 该 View 的 UI 上下文
-        composer.Compose(scope, camera, new ScopeBuildContext(viewScale, renderSize, viewContext));
+        composer.Compose(
+            scope,
+            camera,
+            new ScopeBuildContext(viewScale, renderSize, viewContext),
+            renderDistance
+        );
         // 自适应 far：相机到场景几何包围盒最远角的距离 × 1.15（+10 余量），至少 100
         if (AutoFar && composer.HasWorldBounds)
         {
@@ -694,6 +700,10 @@ public sealed class ScopeRenderer : IDisposable
         {
             effectiveFar = MathF.Max(camera.Far.Value, 1e-3f);
         }
+
+        // 渲染视距：视口远裁剪面同步裁到该距离（超出的三角形被 GPU 远平面裁断）
+        if (renderDistance > 0f)
+            effectiveFar = MathF.Min(effectiveFar, MathF.Max(renderDistance, camera.Near.Value + 0.01f));
 
         var arena = composer.Arena;
         LastVertexCount = arena.Count;

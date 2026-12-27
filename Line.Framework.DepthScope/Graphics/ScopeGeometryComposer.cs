@@ -104,6 +104,7 @@ public sealed class ScopeGeometryComposer
     private Vector3d worldMin;
     private Vector3d worldMax;
     private bool hasWorldBounds;
+    private double renderDistance;
 
     /// <summary>本帧是否有几何包围盒（<see cref="WorldMin"/> / <see cref="WorldMax"/> 有效）。</summary>
     public bool HasWorldBounds => hasWorldBounds;
@@ -132,8 +133,18 @@ public sealed class ScopeGeometryComposer
     /// <param name="scope">场景根</param>
     /// <param name="camera">相机（决定相机相对原点与透明批次排序）</param>
     /// <param name="context">对象的呈现上下文（View 缩放 / 渲染像素尺寸）</param>
-    public void Compose(Scope scope, ScopeCamera camera, ScopeBuildContext context)
+    /// <param name="renderDistance">
+    /// 渲染视距（世界单位；&lt;= 0 表示不限制）：中心点超出这个距离的几何块直接不产出顶点
+    /// （GPU 侧的远裁剪面也同步限制到该距离，边缘的三角形会被裁断）。
+    /// </param>
+    public void Compose(
+        Scope scope,
+        ScopeCamera camera,
+        ScopeBuildContext context,
+        double renderDistance = 0d
+    )
     {
+        this.renderDistance = renderDistance;
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentNullException.ThrowIfNull(camera);
 
@@ -351,6 +362,18 @@ public sealed class ScopeGeometryComposer
 
         Vector3d worldCenter = Vector3d.Transform(localCenter, world);
         double depthSquared = (worldCenter - cameraPos).LengthSquared();
+        // 渲染视距：整块的包围球都在视距外才剔除（大物体只有远处部分被 GPU 远平面裁断）
+        if (renderDistance > 0d)
+        {
+            double dist = Math.Sqrt(depthSquared);
+            Vector3d half = (owner.LocalBoundsMax - owner.LocalBoundsMin) * 0.5d;
+            double sx = Math.Sqrt(world.M11 * world.M11 + world.M21 * world.M21 + world.M31 * world.M31);
+            double sy = Math.Sqrt(world.M12 * world.M12 + world.M22 * world.M22 + world.M32 * world.M32);
+            double sz = Math.Sqrt(world.M13 * world.M13 + world.M23 * world.M23 + world.M33 * world.M33);
+            double radius = half.Length() * Math.Max(sx, Math.Max(sy, sz));
+            if (dist - radius > renderDistance)
+                return;
+        }
 
         ScopeMaterial current = null;
         ScopeBatch batch = default;

@@ -446,5 +446,11 @@ public abstract class ScopeObject
     /// <summary>本地包围盒中心。</summary>
     public Vector3d LocalCenter => (boundsMin + boundsMax) * 0.5d;
 
+    /// <summary>本地包围盒最小角（调用前需已 <see cref="EnsureContent"/>）。</summary>
+    public Vector3d LocalBoundsMin => boundsMin;
+
+    /// <summary>本地包围盒最大角（调用前需已 <see cref="EnsureContent"/>）。</summary>
+    public Vector3d LocalBoundsMax => boundsMax;
+
     #endregion
 }
