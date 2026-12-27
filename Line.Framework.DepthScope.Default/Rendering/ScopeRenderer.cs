@@ -134,7 +134,10 @@ public sealed class ScopeRenderer : IDisposable
     private IShader ssrFragmentShader;
     private IPipeline ssrPipeline;
     private IRenderTarget ssrTarget;
+    private IRenderTarget ssrTargetB;
     private IResourceSet ssrSampleSet;
+    private IResourceSet ssrBlurA;
+    private IResourceSet ssrBlurB;
     private ITexture ssrSampleDepthTex;
     private IDeviceBuffer ssrParamBuffer;
     private IResourceSet ssrParamSet;
@@ -1726,15 +1729,44 @@ public sealed class ScopeRenderer : IDisposable
             return;
 
         Release(ssrTarget);
+        Release(ssrTargetB);
+        Release(ssrBlurA);
+        Release(ssrBlurB);
         ssrTarget = null;
+        ssrTargetB = null;
+        ssrBlurA = null;
+        ssrBlurB = null;
         ssrW = w;
         ssrH = h;
-        ssrTarget = device.ResourceFactory.CreateRenderTarget(
+        var factory = device.ResourceFactory;
+        ssrTarget = factory.CreateRenderTarget(
             new RenderTargetCreateInfo
             {
                 Width = w,
                 Height = h,
                 ColorFormats = [PixelFormat.R8G8B8A8UNorm],
+            }
+        );
+        ssrTargetB = factory.CreateRenderTarget(
+            new RenderTargetCreateInfo
+            {
+                Width = w,
+                Height = h,
+                ColorFormats = [PixelFormat.R8G8B8A8UNorm],
+            }
+        );
+        ssrBlurA = factory.CreateResourceSet(
+            new ResourceSetCreateInfo
+            {
+                Layout = bloomSampleLayout,
+                Bindings = [ResourceBinding.FromTextureSampler(ssrTarget.ColorTextures[0])],
+            }
+        );
+        ssrBlurB = factory.CreateResourceSet(
+            new ResourceSetCreateInfo
+            {
+                Layout = bloomSampleLayout,
+                Bindings = [ResourceBinding.FromTextureSampler(ssrTargetB.ColorTextures[0])],
             }
         );
     }
@@ -1801,6 +1833,12 @@ public sealed class ScopeRenderer : IDisposable
         commandList.SetGraphicsResourceSet(1, ssrParamSet);
         commandList.SetVertexBuffer(0, fullscreenQuadBuffer);
         commandList.Draw(6, 1, 0, 0);
+
+        // 可分离模糊：消除离散步进造成的条纹/锯齿（同时近似粗糙度模糊）
+        UpdateBloomUniform(bloomBlurHBuffer, 1f, 0f, 1f / ssrW, 0f);
+        DrawFullscreenBlit(ssrTargetB, ssrW, ssrH, ssrBlurA, bloomBlurHSet);
+        UpdateBloomUniform(bloomBlurVBuffer, 2f, 0f, 0f, 1f / ssrH);
+        DrawFullscreenBlit(ssrTarget, ssrW, ssrH, ssrBlurB, bloomBlurVSet);
     }
 
     #endregion
@@ -2166,12 +2204,18 @@ public sealed class ScopeRenderer : IDisposable
             Release(set);
         textureSets.Clear();
         Release(ssrTarget);
+        Release(ssrTargetB);
+        Release(ssrBlurA);
+        Release(ssrBlurB);
         Release(ssrSampleSet);
         Release(ssrParamSet);
         Release(ssrParamBuffer);
         Release(ssrPipeline);
         Release(ssrFragmentShader);
         ssrTarget = null;
+        ssrTargetB = null;
+        ssrBlurA = null;
+        ssrBlurB = null;
         ssrSampleSet = null;
         ssrSampleDepthTex = null;
         ssrParamSet = null;
@@ -2674,8 +2718,8 @@ void main()
     vec3 R = reflect(V, N);    // 反射方向（离开表面）
     vec3 start = p + N * (Params.y * 0.5);
 
-    const int STEPS = 40;
-    float stepScale = Params.x / float(STEPS) * 0.3;
+    const int STEPS = 48;
+    float stepScale = Params.x / float(STEPS) * 0.2;
     float t = 0.0;
     float prevT = 0.0;
     float hit = 0.0;
@@ -2687,7 +2731,7 @@ void main()
     {
         // 递增步长：近处细、远处粗
         prevT = t;
-        t += stepScale * (1.0 + float(i) * 0.35);
+        t += stepScale * (1.0 + float(i) * 0.22);
         vec3 ray = start + R * t;
         if (ray.z >= Proj.z)
             break;
