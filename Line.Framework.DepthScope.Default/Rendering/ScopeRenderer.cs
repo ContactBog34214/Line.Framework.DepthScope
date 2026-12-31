@@ -3364,6 +3364,8 @@ layout(set = 1, binding = 0, std140) uniform Frame
     mat4 InvViewProj;
     vec4 ProjInfo;
     vec4 ScreenInfo;       // xy = 渲染尺寸, zw = 1/尺寸（gl_FragCoord → uv 用）
+    vec4 RenderInfo;
+    vec4 CameraFwd;        // xyz = 相机朝向：视线深度 = dot(相机相对位置, xyz)
 };
 
 // 阴影贴图里存的是打包的 24 位深度（R 高 8 位、G 中 8 位、B 低 8 位）
@@ -3412,10 +3414,13 @@ vec3 PackDepth01(float d)
 
 void main()
 {
-    // 透明 forward 没有深度附件：手动对比 G-Buffer 的不透明线性深度做遮挡（挡在后面就丢弃）
+    // 透明 forward 没有深度附件：手动对比 G-Buffer 的不透明线性深度做遮挡（挡在后面就丢弃）。
+    // 必须与 G-Buffer 写入时用同一度量：沿相机朝向的线性视深 dot(P, CameraFwd) / far，
+    // 不能用相机相对位置的 z 分量（相机俯视/斜视时两者差很多，会导致遮挡判断反掉）。
     vec2 screenUv = gl_FragCoord.xy * ScreenInfo.zw;
     float opaqueD = DecodeShadowDepth(texture(_gbufDepth, screenUv).rgb);
-    if (opaqueD < 0.9995 && fsin_Pos.z > opaqueD * DepthInfo.x + 1.0)
+    float viewDepth = dot(fsin_Pos, CameraFwd.xyz);
+    if (opaqueD < 0.9995 && viewDepth > opaqueD * DepthInfo.x + 1.0)
         discard;
 
     float nLen = length(fsin_Normal);
