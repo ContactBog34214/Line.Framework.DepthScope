@@ -2155,7 +2155,9 @@ public sealed class ScopeRenderer : IDisposable
         data[130] = 1f / MathF.Max(viewW, 1f);
         data[131] = 1f / MathF.Max(viewH, 1f);
 
-        // 渲染视距：RenderInfo(132..135) x=视距 y=淡出距离；CameraFwd(136..139) = 相机朝向
+        // 渲染视距：RenderInfo(132..135) x=视距 y=淡出距离；CameraFwd(136..139) = 相机朝向（已归一化）。
+        // 所有着色器（G-Buffer / 延迟光照 / 阴影 / 透明 forward）共用这一个 Frame UBO 与 frameLayout，
+        // 末尾追加字段时必须同步它们的 std140 布局（总大小 FrameUniformBytes = 560）。
         data[132] = currentRenderDistance;
         data[133] = currentRenderDistanceFade;
         data[134] = 0f;
@@ -3419,7 +3421,12 @@ void main()
     // 不能用相机相对位置的 z 分量（相机俯视/斜视时两者差很多，会导致遮挡判断反掉）。
     vec2 screenUv = gl_FragCoord.xy * ScreenInfo.zw;
     float opaqueD = DecodeShadowDepth(texture(_gbufDepth, screenUv).rgb);
-    float viewDepth = dot(fsin_Pos, CameraFwd.xyz);
+    // CameraFwd 由 CPU 侧 UpdateFrameUniforms 写入同一份帧 UBO 的 data[136..139]
+    // （FrameUniformBytes = 560 = 140 floats；RenderInfo 在 data[132..135]，本着色器的
+    // Frame UBO 字段顺序与其他程序完全一致、共用 frameLayout 与 slot.FrameBuffer）。
+    // 相机朝向在 ScopeCamera.Forward 里已归一化；这里再兜底一次（万一读到 0 用默认 +Z）。
+    vec3 camFwd = dot(CameraFwd.xyz, CameraFwd.xyz) > 1e-8 ? CameraFwd.xyz : vec3(0.0, 0.0, 1.0);
+    float viewDepth = dot(fsin_Pos, camFwd);
     if (opaqueD < 0.9995 && viewDepth > opaqueD * DepthInfo.x + 1.0)
         discard;
 
