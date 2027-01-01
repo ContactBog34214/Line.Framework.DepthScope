@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -42,6 +43,11 @@ public sealed class ScopeRenderer : IDisposable
     /// + vec4 RenderInfo(16) + vec4 CameraFwd(16) = 560。
     /// </summary>
     private const int FrameUniformBytes = 560;
+
+    // 帧 UBO 末尾两个字段的 float 偏移（与所有着色器 Frame UBO 的 std140 布局一一对应）：
+    // RenderInfo @ 132..135，CameraFwd @ 136..139（两者共同使总大小凑满 140 floats = 560 字节）。
+    private const int FrameRenderInfoOffset = 132;
+    private const int FrameCameraFwdOffset = 136;
 
     /// <summary>SSAO 参数 UBO：mat4 VP + mat4 InvVP + Params + Screen + Proj + CameraFwd = 192。</summary>
     private const int SsaoUniformBytes = 192;
@@ -2155,16 +2161,19 @@ public sealed class ScopeRenderer : IDisposable
         data[130] = 1f / MathF.Max(viewW, 1f);
         data[131] = 1f / MathF.Max(viewH, 1f);
 
-        // 渲染视距：RenderInfo(132..135) x=视距 y=淡出距离；CameraFwd(136..139) = 相机朝向
-        data[132] = currentRenderDistance;
-        data[133] = currentRenderDistanceFade;
-        data[134] = 0f;
-        data[135] = 0f;
+        // 渲染视距：RenderInfo x=视距 y=淡出距离；CameraFwd = 相机朝向（ScopeCamera.Forward 已归一化）。
+        // 所有着色器（G-Buffer / 延迟光照 / 阴影 / 透明 forward）共用这一个 Frame UBO 与 frameLayout，
+        // 末尾追加字段时必须同步它们的 std140 布局（总大小 FrameUniformBytes = 560）。
+        Debug.Assert(data.Length == FrameUniformBytes / sizeof(float));
+        data[FrameRenderInfoOffset] = currentRenderDistance;
+        data[FrameRenderInfoOffset + 1] = currentRenderDistanceFade;
+        data[FrameRenderInfoOffset + 2] = 0f;
+        data[FrameRenderInfoOffset + 3] = 0f;
         Vector3d fwd = camera.Forward;
-        data[136] = (float)fwd.X;
-        data[137] = (float)fwd.Y;
-        data[138] = (float)fwd.Z;
-        data[139] = 0f;
+        data[FrameCameraFwdOffset] = (float)fwd.X;
+        data[FrameCameraFwdOffset + 1] = (float)fwd.Y;
+        data[FrameCameraFwdOffset + 2] = (float)fwd.Z;
+        data[FrameCameraFwdOffset + 3] = 0f;
 
         slot.FrameBuffer.Update(0, MemoryMarshal.AsBytes(data));
     }
@@ -3364,6 +3373,8 @@ layout(set = 1, binding = 0, std140) uniform Frame
     mat4 InvViewProj;
     vec4 ProjInfo;
     vec4 ScreenInfo;       // xy = 渲染尺寸, zw = 1/尺寸（gl_FragCoord → uv 用）
+    vec4 RenderInfo;
+    vec4 CameraFwd;        // xyz = 相机朝向：视线深度 = dot(相机相对位置, xyz)
 };
 
 // 阴影贴图里存的是打包的 24 位深度（R 高 8 位、G 中 8 位、B 低 8 位）
@@ -3412,10 +3423,20 @@ vec3 PackDepth01(float d)
 
 void main()
 {
-    // 透明 forward 没有深度附件：手动对比 G-Buffer 的不透明线性深度做遮挡（挡在后面就丢弃）
+    // 透明 forward 没有深度附件：手动对比 G-Buffer 的不透明线性深度做遮挡（挡在后面就丢弃）。
+    // 必须与 G-Buffer 写入时用同一度量：沿相机朝向的线性视深 dot(P, CameraFwd) / far，
+    // 不能用相机相对位置的 z 分量（相机俯视/斜视时两者差很多，会导致遮挡判断反掉）。
     vec2 screenUv = gl_FragCoord.xy * ScreenInfo.zw;
     float opaqueD = DecodeShadowDepth(texture(_gbufDepth, screenUv).rgb);
-    if (opaqueD < 0.9995 && fsin_Pos.z > opaqueD * DepthInfo.x + 1.0)
+    // CameraFwd 由 CPU 侧 UpdateFrameUniforms 写入同一份帧 UBO 的 data[136..139]
+    // （FrameUniformBytes = 560 = 140 floats；RenderInfo 在 data[132..135]，本着色器的
+    // Frame UBO 字段顺序与其他程序完全一致、共用 frameLayout 与 slot.FrameBuffer）。
+    // fsin_Pos 是相机相对位置，CameraFwd 是相机朝向单位向量（ScopeCamera.Forward 已归一化），
+    // 因此 dot(fsin_Pos, CameraFwd) 就是沿视线的线性深度。这里不做 +Z 之类的方向兜底：
+    // 兜底方向只有在相机恰好朝世界 +Z 时才等于视深，其他朝向下会给出错误遮挡，
+    // 反而会掩盖 UBO 布局/绑定错误（宁可直接失败暴露问题）。
+    float viewDepth = dot(fsin_Pos, CameraFwd.xyz);
+    if (opaqueD < 0.9995 && viewDepth > opaqueD * DepthInfo.x + 1.0)
         discard;
 
     float nLen = length(fsin_Normal);
